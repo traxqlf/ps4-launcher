@@ -678,10 +678,10 @@ fn state_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_state(app: &tauri::AppHandle) -> TrophyState {
+    // Repli sur `trophies_cache.json.bak` si le fichier principal est abîmé.
     state_path(app)
         .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str::<TrophyState>(&raw).ok())
+        .and_then(|path| crate::load_json_with_backup::<TrophyState>(&path).ok().flatten())
         .unwrap_or_default()
 }
 
@@ -690,7 +690,9 @@ fn save_state(app: &tauri::AppHandle, state: &TrophyState) {
         return;
     };
     if let Ok(raw) = serde_json::to_string_pretty(state) {
-        let _ = fs::write(path, raw);
+        if let Err(error) = crate::save_json_atomic(&path, &raw) {
+            eprintln!("[trophées] sauvegarde de l'état impossible: {error}");
+        }
     }
 }
 

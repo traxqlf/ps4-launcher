@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,10 @@ use uuid::Uuid;
 
 use base64::Engine as _;
 
+mod detect;
+mod themes;
+#[cfg(test)]
+mod tests;
 mod trophies;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -100,6 +105,148 @@ const GENERIC_STEMS: [&str; 11] = [
     "setup",
 ];
 
+/// Ajoute un suffixe au chemin complet (`games.json` → `games.json.bak`).
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+/// Écrit `raw` dans un temporaire du même dossier puis force l'écriture sur
+/// le disque. Le temporaire est supprimé en cas d'échec.
+fn write_synced_temp(temp: &Path, raw: &str) -> Result<(), String> {
+    let result = fs::File::create(temp)
+        .map_err(|error| error.to_string())
+        .and_then(|mut file| {
+            file.write_all(raw.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = result {
+        let _ = fs::remove_file(temp);
+        return Err(format!(
+            "écriture de {} impossible: {error}",
+            temp.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Sérialise les sauvegardes JSON de l'application : deux commandes
+/// concurrentes n'écrivent jamais le même fichier temporaire en même temps.
+static JSON_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_json_save() -> std::sync::MutexGuard<'static, ()> {
+    JSON_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Sauvegarde protégée en trois temps : nouveau contenu dans un temporaire
+/// synchronisé, ancien fichier (s'il est encore valide) recopié en `.bak`,
+/// puis remplacement atomique du fichier principal par renommage. Un arrêt
+/// pendant l'écriture laisse donc toujours un fichier complet et lisible.
+pub(crate) fn save_json_atomic(path: &Path, raw: &str) -> Result<(), String> {
+    // Un seul enregistrement à la fois : les noms de travail (.tmp, .bak.tmp)
+    // sont fixes et ne doivent jamais être partagés par deux écritures.
+    let _guard = lock_json_save();
+    let Some(parent) = path.parent() else {
+        return Err(format!("dossier introuvable pour {}", path.display()));
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("création de {} impossible: {e}", parent.display()))?;
+
+    let temp = path_with_suffix(path, ".tmp");
+    let backup = path_with_suffix(path, ".bak");
+    let backup_temp = path_with_suffix(path, ".bak.tmp");
+
+    write_synced_temp(&temp, raw)?;
+
+    // L'ancien contenu ne devient la copie de secours que s'il est valide :
+    // un fichier déjà abîmé n'écrase jamais une bonne sauvegarde.
+    let previous = fs::read_to_string(path)
+        .ok()
+        .filter(|previous| serde_json::from_str::<serde_json::Value>(previous).is_ok());
+    if let Some(previous) = previous {
+        let saved = write_synced_temp(&backup_temp, &previous).and_then(|_| {
+            fs::rename(&backup_temp, &backup)
+                .map_err(|error| format!("sauvegarde de {} impossible: {error}", backup.display()))
+        });
+        if let Err(error) = saved {
+            let _ = fs::remove_file(&backup_temp);
+            eprintln!("[données] {error}");
+        }
+    }
+
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "remplacement de {} impossible: {error}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Lit un fichier JSON protégé par une copie `.bak`. Si le fichier principal
+/// est absent, illisible ou tronqué, la copie est utilisée et le principal
+/// est réparé. `Ok(None)` : aucun fichier ou fichier vide (premier lancement).
+pub(crate) fn load_json_with_backup<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
+    let mut failure: Option<String> = None;
+    match fs::read_to_string(path) {
+        // Un fichier vide est traité comme absent : la copie de secours, si
+        // elle existe, est préférée à une bibliothèque vide.
+        Ok(raw) if raw.trim().is_empty() => {}
+        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) => {
+                failure = Some(format!("parsing de {} impossible: {error}", path.display()));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            failure = Some(format!("lecture de {} impossible: {error}", path.display()));
+        }
+    }
+
+    let backup = path_with_suffix(path, ".bak");
+    if let Ok(backup_raw) = fs::read_to_string(&backup)
+        && !backup_raw.trim().is_empty()
+        && let Ok(value) = serde_json::from_str::<T>(&backup_raw)
+    {
+        eprintln!(
+            "[données] {} illisible, copie de secours utilisée",
+            path.display()
+        );
+        // Répare le fichier principal sans toucher à la copie de secours,
+        // sous le même verrou que les sauvegardes (même temporaire `.tmp`).
+        let temp = path_with_suffix(path, ".tmp");
+        let repaired = {
+            let _guard = lock_json_save();
+            write_synced_temp(&temp, &backup_raw).and_then(|_| {
+                fs::rename(&temp, path).map_err(|error| {
+                    format!("remplacement de {} impossible: {error}", path.display())
+                })
+            })
+        };
+        if let Err(error) = repaired {
+            let _ = fs::remove_file(&temp);
+            eprintln!(
+                "[données] réparation de {} impossible: {error}",
+                path.display()
+            );
+        }
+        return Ok(Some(value));
+    }
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
 fn games_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -112,21 +259,13 @@ fn games_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn load_games(app: &tauri::AppHandle) -> Result<Vec<Game>, String> {
     let path = games_file(app)?;
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("lecture de {} impossible: {e}", path.display())),
-    };
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str(&raw).map_err(|e| format!("parsing de {} impossible: {e}", path.display()))
+    Ok(load_json_with_backup::<Vec<Game>>(&path)?.unwrap_or_default())
 }
 
 fn save_games(app: &tauri::AppHandle, games: &[Game]) -> Result<(), String> {
     let path = games_file(app)?;
     let raw = serde_json::to_string_pretty(games).map_err(|e| e.to_string())?;
-    fs::write(&path, raw).map_err(|e| format!("écriture de {} impossible: {e}", path.display()))
+    save_json_atomic(&path, &raw)
 }
 
 fn profile_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -141,21 +280,13 @@ fn profile_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn load_profile(app: &tauri::AppHandle) -> Result<UserProfile, String> {
     let path = profile_file(app)?;
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UserProfile::default()),
-        Err(e) => return Err(format!("lecture de {} impossible: {e}", path.display())),
-    };
-    if raw.trim().is_empty() {
-        return Ok(UserProfile::default());
-    }
-    serde_json::from_str(&raw).map_err(|e| format!("parsing de {} impossible: {e}", path.display()))
+    Ok(load_json_with_backup::<UserProfile>(&path)?.unwrap_or_default())
 }
 
 fn save_profile(app: &tauri::AppHandle, profile: &UserProfile) -> Result<(), String> {
     let path = profile_file(app)?;
     let raw = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(&path, raw).map_err(|e| format!("écriture de {} impossible: {e}", path.display()))
+    save_json_atomic(&path, &raw)
 }
 
 fn now_millis() -> u64 {
@@ -364,13 +495,13 @@ fn steam_appid_from_manifests(dir: &Path) -> Option<String> {
         let Ok(content) = fs::read_to_string(entry.path()) else {
             continue;
         };
-        let Some(installdir) = vdf_value(&content, "installdir") else {
+        let Some(installdir) = detect::vdf_value(&content, "installdir") else {
             continue;
         };
         if !installdir.trim().eq_ignore_ascii_case(&game_folder) {
             continue;
         }
-        let appid = vdf_value(&content, "appid").unwrap_or_else(|| {
+        let appid = detect::vdf_value(&content, "appid").unwrap_or_else(|| {
             file_name
                 .trim_start_matches("appmanifest_")
                 .trim_end_matches(".acf")
@@ -761,6 +892,175 @@ fn cached_artwork_url(file: &str, stamp: u64) -> String {
     format!("{COVERS_SCHEME}://localhost/{file}?v={stamp}")
 }
 
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+fn write_exe_icon(_exe: &Path, _target: &Path) -> Result<(), String> {
+    Err("extraction de l'icône .exe disponible uniquement sous Windows".to_string())
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+#[allow(non_snake_case)]
+unsafe extern "system" {
+    fn PrivateExtractIconsW(
+        sz_file_name: *const u16,
+        n_icon_index: i32,
+        cx_icon: i32,
+        cy_icon: i32,
+        phicon: *mut *mut std::ffi::c_void,
+        piconid: *mut u32,
+        n_icons: u32,
+        flags: u32,
+    ) -> u32;
+}
+
+#[cfg(target_os = "windows")]
+fn write_exe_icon(exe: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::shared::windef::{HGDIOBJ, HICON};
+    use winapi::um::wingdi::{
+        BI_RGB, BITMAP, BITMAPINFO, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+        GetDIBits, GetObjectW, SelectObject,
+    };
+    use winapi::um::winuser::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    let wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut icons: [HICON; 1] = [std::ptr::null_mut()];
+    let mut icon_id: u32 = 0;
+    let extracted = unsafe {
+        PrivateExtractIconsW(
+            wide.as_ptr(),
+            0,
+            256,
+            256,
+            icons.as_mut_ptr() as *mut *mut std::ffi::c_void,
+            &mut icon_id,
+            1,
+            0,
+        )
+    };
+    if extracted == 0 || icons[0].is_null() {
+        return Err("aucune icône exploitable dans cet exécutable".to_string());
+    }
+    let icon = icons[0];
+
+    let result = (|| -> Result<(), String> {
+        let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+        if unsafe { GetIconInfo(icon, &mut info) } == 0 {
+            return Err("lecture de l'icône Windows impossible".to_string());
+        }
+        let color = info.hbmColor;
+        let mask = info.hbmMask;
+
+        let outcome = (|| -> Result<(), String> {
+            if color.is_null() {
+                return Err("icône monochrome non prise en charge".to_string());
+            }
+
+            let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
+            let read = unsafe {
+                GetObjectW(
+                    color as HGDIOBJ,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    &mut bitmap as *mut BITMAP as *mut _,
+                )
+            };
+            if read == 0 {
+                return Err("dimensions de l'icône illisibles".to_string());
+            }
+
+            let width = bitmap.bmWidth;
+            let height = bitmap.bmHeight;
+            if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
+                return Err(format!("taille d'icône inattendue: {width}×{height}"));
+            }
+
+            let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+            if dc.is_null() {
+                return Err("contexte graphique Windows indisponible".to_string());
+            }
+            let previous = unsafe { SelectObject(dc, color as HGDIOBJ) };
+
+            let mut header: BITMAPINFO = unsafe { std::mem::zeroed() };
+            header.bmiHeader.biSize = std::mem::size_of_val(&header.bmiHeader) as u32;
+            header.bmiHeader.biWidth = width;
+            header.bmiHeader.biHeight = -height;
+            header.bmiHeader.biPlanes = 1;
+            header.bmiHeader.biBitCount = 32;
+            header.bmiHeader.biCompression = BI_RGB;
+
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            let lines = unsafe {
+                GetDIBits(
+                    dc,
+                    color,
+                    0,
+                    height as u32,
+                    pixels.as_mut_ptr() as *mut _,
+                    &mut header,
+                    DIB_RGB_COLORS,
+                )
+            };
+            unsafe {
+                SelectObject(dc, previous);
+                DeleteDC(dc);
+            }
+            if lines == 0 {
+                return Err("pixels de l'icône illisibles".to_string());
+            }
+
+            // GetDIBits renvoie du BGRA ; les anciennes icônes n'ont pas d'alpha.
+            let mut has_alpha = false;
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+                if pixel[3] != 0 {
+                    has_alpha = true;
+                }
+            }
+            if !has_alpha {
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+            }
+
+            let file = fs::File::create(target)
+                .map_err(|e| format!("création de {} impossible: {e}", target.display()))?;
+            let writer = std::io::BufWriter::new(file);
+            let mut encoder = png::Encoder::new(writer, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut png_writer = encoder
+                .write_header()
+                .map_err(|e| format!("en-tête PNG impossible: {e}"))?;
+            png_writer
+                .write_image_data(&pixels)
+                .map_err(|e| format!("écriture PNG impossible: {e}"))?;
+            png_writer
+                .finish()
+                .map_err(|e| format!("finalisation PNG impossible: {e}"))?;
+            Ok(())
+        })();
+
+        unsafe {
+            if !color.is_null() {
+                DeleteObject(color as HGDIOBJ);
+            }
+            if !mask.is_null() {
+                DeleteObject(mask as HGDIOBJ);
+            }
+        }
+        outcome
+    })();
+
+    unsafe { DestroyIcon(icon) };
+    result
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn icons_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -1786,6 +2086,37 @@ const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 /// concurrents (clavier, clic, manette) sont rejetés avant tout `Command::new`.
 static GAME_LAUNCH_LOCK: AtomicBool = AtomicBool::new(false);
 
+/// Session de jeu en cours de suivi : `quit_app` s'en sert pour créditer la
+/// partie et arrêter la surveillance avant de quitter.
+#[derive(Clone)]
+struct ActiveSession {
+    game_id: String,
+    started: Instant,
+    /// Demande d'arrêt adressée au thread de surveillance.
+    stop_requested: Arc<AtomicBool>,
+    /// Passé à vrai une seule fois par la clôture de la session.
+    finalized: Arc<AtomicBool>,
+}
+
+static ACTIVE_SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
+
+/// Sérialise la clôture d'une session : le moniteur et `quit_app` peuvent
+/// arriver en même temps, un seul crédite la durée.
+static SESSION_FINALIZE_LOCK: Mutex<()> = Mutex::new(());
+
+fn register_active_session(game_id: &str, started: Instant) -> ActiveSession {
+    let session = ActiveSession {
+        game_id: game_id.to_string(),
+        started,
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        finalized: Arc::new(AtomicBool::new(false)),
+    };
+    if let Ok(mut slot) = ACTIVE_SESSION.lock() {
+        *slot = Some(session.clone());
+    }
+    session
+}
+
 /// Cible réelle d'un lancement : programme exécuté, dossier d'installation du
 /// jeu, et exécutables reconnus pendant toute la session.
 struct LaunchPlan {
@@ -2050,6 +2381,34 @@ fn monitor_game_session(
     exit_code: &Mutex<Option<i32>>,
     exit_at: &Mutex<Option<Instant>>,
     started: Instant,
+    stop_requested: &AtomicBool,
+) -> (Duration, Option<i32>) {
+    monitor_game_session_with_interval(
+        plan,
+        initial_pid,
+        child_exited,
+        fast_failure,
+        exit_code,
+        exit_at,
+        started,
+        stop_requested,
+        PROCESS_POLL_INTERVAL,
+    )
+}
+
+/// Même surveillance avec un intervalle d'échantillonnage explicite, pour les
+/// tests qui ne peuvent pas attendre cinq secondes par itération.
+#[allow(clippy::too_many_arguments)]
+fn monitor_game_session_with_interval(
+    plan: &LaunchPlan,
+    initial_pid: u32,
+    child_exited: &AtomicBool,
+    fast_failure: &AtomicBool,
+    exit_code: &Mutex<Option<i32>>,
+    exit_at: &Mutex<Option<Instant>>,
+    started: Instant,
+    stop_requested: &AtomicBool,
+    poll: Duration,
 ) -> (Duration, Option<i32>) {
     let mut system = System::new();
     let mut last_seen = started;
@@ -2062,7 +2421,12 @@ fn monitor_game_session(
     let mut grace_deadline = plan.indirect.then(|| Instant::now() + BOOTSTRAP_GRACE);
 
     loop {
-        std::thread::sleep(PROCESS_POLL_INTERVAL);
+        std::thread::sleep(poll);
+        // Quitter le launcher pendant une partie : le moniteur rend la main
+        // sans attendre la fin du jeu (la durée est créditée par quit_app).
+        if stop_requested.load(Ordering::SeqCst) {
+            break;
+        }
         let now = Instant::now();
         let child_alive = !child_exited.load(Ordering::Relaxed);
         let matching = child_alive || find_game_process(&mut system, plan, initial_pid);
@@ -2096,7 +2460,10 @@ fn monitor_game_session(
 
     // Session reconnue : dernière observation. Sinon, seule la durée du
     // processus réellement lancé est créditée (échec de démarrage).
-    let elapsed = if observed {
+    let elapsed = if stop_requested.load(Ordering::SeqCst) {
+        // Arrêt demandé pendant que le jeu tourne encore.
+        Instant::now().saturating_duration_since(started)
+    } else if observed {
         last_seen.saturating_duration_since(started)
     } else {
         exit_at
@@ -2236,14 +2603,58 @@ fn sync_trophies_on_startup(app: tauri::AppHandle) {
     });
 }
 
+/// Ramène le launcher au premier plan : réafficher, retirer le premier plan
+/// forcé, restaurer, réimposer le plein écran puis prendre le focus. Ordre
+/// Windows : `unminimize` seul ne suffit pas si la fenêtre a été masquée.
+fn reveal_launcher_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_always_on_top(false);
+        let _ = window.unminimize();
+        let _ = window.set_fullscreen(true);
+        let _ = window.set_focus();
+    }
+}
+
 /// Rend la main au launcher : durée créditée et sauvegardée, fenêtre restaurée
 /// au premier plan, plein écran réimposé, puis événements pour le front.
+/// Crédite une session au jeu `game_id` : durée cumulée sans débordement et
+/// date de la dernière partie. Renvoie le total et la date si le jeu existe.
+fn credit_session_playtime(
+    games: &mut [Game],
+    game_id: &str,
+    seconds: u64,
+    played_at: u64,
+) -> Option<(u64, u64)> {
+    let game = games.iter_mut().find(|game| game.id == game_id)?;
+    game.playtime_seconds = game.playtime_seconds.saturating_add(seconds);
+    game.last_played = Some(played_at);
+    Some((game.playtime_seconds, played_at))
+}
+
+/// Un jeu qui rend la main presque aussitôt avec un code non nul n'a pas
+/// démarré correctement (mauvaise DLL, dépendance manquante, etc.).
+fn session_crashed(elapsed: Duration, exit_code: Option<i32>) -> bool {
+    elapsed < CRASH_WINDOW && exit_code.is_some_and(|code| code != 0)
+}
+
 fn finish_game_session(
     app: &tauri::AppHandle,
     game_id: &str,
     elapsed: Duration,
     exit_code: Option<i32>,
+    finalized: &Arc<AtomicBool>,
+    quitting: bool,
 ) {
+    // Un seul crédit par session : le moniteur et `quit_app` peuvent tenter
+    // de clôturer la même partie au même instant. Le second attend que le
+    // premier ait fini d'écrire, puis ne fait rien.
+    let _guard = SESSION_FINALIZE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if finalized.swap(true, Ordering::SeqCst) {
+        return;
+    }
     // Crédit immédiat côté Rust : la durée est écrite sur le disque même si la
     // WebView est suspendue, masquée ou en cours de rechargement. L'unité est
     // la seconde, donc les sessions de moins d'une minute restent comptées.
@@ -2252,11 +2663,11 @@ fn finish_game_session(
     let mut last_played = None;
     match load_games(app) {
         Ok(mut games) => {
-            if let Some(game) = games.iter_mut().find(|game| game.id == game_id) {
-                game.playtime_seconds = game.playtime_seconds.saturating_add(seconds);
-                game.last_played = Some(now_millis());
-                total_playtime_seconds = game.playtime_seconds;
-                last_played = game.last_played;
+            if let Some((total, played_at)) =
+                credit_session_playtime(&mut games, game_id, seconds, now_millis())
+            {
+                total_playtime_seconds = total;
+                last_played = Some(played_at);
             }
             match save_games(app, &games) {
                 Ok(()) => {
@@ -2274,38 +2685,41 @@ fn finish_game_session(
         Err(error) => eprintln!("[session] lecture de la bibliothèque impossible: {error}"),
     }
 
-    if let Some(window) = app.get_webview_window("main") {
-        // Ordre Windows : réafficher, restaurer, puis voler le premier plan.
-        // `unminimize` seul ne suffit pas si la fenêtre a été masquée.
-        let _ = window.show();
-        let _ = window.set_always_on_top(false);
-        let _ = window.unminimize();
-        let _ = window.set_fullscreen(true);
-        let _ = window.set_focus();
+    if !quitting {
+        reveal_launcher_window(app);
+
+        let crashed = session_crashed(elapsed, exit_code);
+        if crashed {
+            eprintln!(
+                "[session] {game_id} s'est arrêté après {} ms (code {:?})",
+                elapsed.as_millis(),
+                exit_code
+            );
+        }
+        let payload = GameSessionEnded {
+            game_id: game_id.to_string(),
+            duration_seconds: seconds,
+            total_playtime_seconds,
+            last_played,
+            exit_code,
+            crashed,
+        };
+        if let Err(error) = app.emit("game-session-ended", payload) {
+            eprintln!("[session] émission de game-session-ended impossible: {error}");
+        }
+        let _ = app.emit("game-closed", game_id);
     }
 
-    // Un jeu qui rend la main presque aussitôt avec un code non nul n'a pas
-    // démarré correctement (mauvaise DLL, dépendance manquante, etc.).
-    let crashed = elapsed < CRASH_WINDOW && exit_code.is_some_and(|code| code != 0);
-    if crashed {
-        eprintln!(
-            "[session] {game_id} s'est arrêté après {} ms (code {:?})",
-            elapsed.as_millis(),
-            exit_code
-        );
+    // La session est retirée avant de libérer le verrou : un relancement
+    // immédiat ne peut pas voir sa nouvelle session effacée par l'ancienne.
+    // La comparaison porte sur la session elle-même, pas sur l'identifiant.
+    if let Ok(mut slot) = ACTIVE_SESSION.lock()
+        && slot
+            .as_ref()
+            .is_some_and(|session| Arc::ptr_eq(&session.finalized, finalized))
+    {
+        *slot = None;
     }
-    let payload = GameSessionEnded {
-        game_id: game_id.to_string(),
-        duration_seconds: seconds,
-        total_playtime_seconds,
-        last_played,
-        exit_code,
-        crashed,
-    };
-    if let Err(error) = app.emit("game-session-ended", payload) {
-        eprintln!("[session] émission de game-session-ended impossible: {error}");
-    }
-    let _ = app.emit("game-closed", game_id);
 
     // La session est entièrement terminée et enregistrée : un nouveau lancement
     // est autorisé. Le verrou n'est libéré qu'après l'écriture disque, pour
@@ -2313,7 +2727,11 @@ fn finish_game_session(
     GAME_LAUNCH_LOCK.store(false, Ordering::SeqCst);
 
     // Succès obtenus pendant la partie : relus immédiatement après la fermeture.
-    trigger_trophy_sync(app, game_id.to_string());
+    // Lors d'une fermeture du launcher, la passe de démarrage suivante s'en
+    // charge : inutile de lancer une requête réseau pendant l'extinction.
+    if !quitting {
+        trigger_trophy_sync(app, game_id.to_string());
+    }
 }
 
 /// Lance le jeu puis surveille sa session jusqu'à la fermeture complète. Le
@@ -2336,6 +2754,9 @@ fn run_game_session(
 
     let mut child = spawn_game(&plan, &title)?;
     let initial_pid = child.id();
+
+    // Le processus tourne : la session devient visible de `quit_app`.
+    let session = register_active_session(&game_id, started);
 
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -2387,8 +2808,7 @@ fn run_game_session(
         std::thread::spawn(move || {
             let status = child.wait();
             let code = status.ok().and_then(|status| status.code());
-            let failed = Instant::now().saturating_duration_since(started) < CRASH_WINDOW
-                && code.is_some_and(|code| code != 0);
+            let failed = session_crashed(Instant::now().saturating_duration_since(started), code);
             if let Ok(mut slot) = exit_code.lock() {
                 *slot = code;
             }
@@ -2409,11 +2829,19 @@ fn run_game_session(
             &exit_code,
             &exit_at,
             started,
+            &session.stop_requested,
         );
         // La session est finie : la surveillance de fenêtre ne doit plus
         // masquer le retour au launcher.
         stop.store(true, Ordering::Relaxed);
-        finish_game_session(&app, &game_id, elapsed, code);
+        finish_game_session(
+            &app,
+            &game_id,
+            elapsed,
+            code,
+            &session.finalized,
+            false,
+        );
     });
     Ok(())
 }
@@ -2466,1139 +2894,29 @@ fn get_games(app: tauri::AppHandle) -> Result<Vec<Game>, String> {
     load_games(&app)
 }
 
-/// Fermeture propre demandée par le bouton Alimentation : quitte l'application
-/// en laissant Tauri démonter ses fenêtres et ses ressources.
+/// Fermeture propre demandée par le bouton Alimentation : une partie encore
+/// suivie est d'abord clôturée (durée créditée et écrite, surveillance
+/// arrêtée), puis l'application quitte en laissant Tauri démonter ses fenêtres
+/// et ses ressources.
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    let session = ACTIVE_SESSION
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(session) = session {
+        session.stop_requested.store(true, Ordering::SeqCst);
+        let elapsed = session.started.elapsed();
+        finish_game_session(
+            &app,
+            &session.game_id,
+            elapsed,
+            None,
+            &session.finalized,
+            true,
+        );
+    }
     app.exit(0);
-}
-
-/* ────────────── Musiques de thème automatiques (yt-dlp) ────────────── */
-
-const THEMES_DIR: &str = "themes";
-const YTDLP_DIR: &str = "bin";
-const THEME_EXTENSIONS: [&str; 6] = ["m4a", "webm", "mp3", "opus", "ogg", "aac"];
-
-fn themes_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir indisponible: {e}"))?
-        .join(THEMES_DIR);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("création de {} impossible: {e}", dir.display()))?;
-    Ok(dir)
-}
-
-/// Lit un fichier de thème et le renvoie en base64 : repli du front quand
-/// `fetch` sur `asset://` est refusé par la WebView (WKWebView sur macOS).
-#[tauri::command]
-fn read_theme_audio(app: tauri::AppHandle, theme_path: String) -> Result<String, String> {
-    let themes = themes_dir(&app)?;
-    let root = themes
-        .canonicalize()
-        .map_err(|e| format!("dossier des thèmes introuvable: {e}"))?;
-    let path = PathBuf::from(&theme_path)
-        .canonicalize()
-        .map_err(|e| format!("thème introuvable: {e}"))?;
-    if !path.starts_with(&root) {
-        return Err("chemin de thème hors du dossier autorisé".to_string());
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("lecture du thème impossible: {e}"))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-fn existing_theme(themes: &Path, game_id: &str) -> Option<PathBuf> {
-    THEME_EXTENSIONS
-        .iter()
-        .map(|ext| themes.join(format!("{game_id}.{ext}")))
-        .find(|path| path.is_file())
-}
-
-/* ── Correspondance stricte des bandes-son ── */
-
-/// Incrémenté à chaque durcissement des règles : un cache dont la provenance
-/// n'a pas été validée par cette version est purgé, jamais rejoué.
-const THEME_VALIDATION_VERSION: u32 = 2;
-const THEME_MIN_DURATION: f64 = 30.0;
-const THEME_MAX_DURATION: f64 = 600.0;
-const THEME_MIN_CONFIDENCE: u32 = 75;
-const THEME_SEARCH_RESULTS: usize = 10;
-const THEME_MIN_FILE_BYTES: u64 = 64 * 1024;
-
-/// Pause demandée par le front (jeu en cours, fenêtre masquée, lancement).
-static THEME_FETCH_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-static THEME_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[tauri::command]
-fn cancel_theme_fetch() {
-    THEME_FETCH_ENABLED.store(false, std::sync::atomic::Ordering::SeqCst);
-}
-
-#[tauri::command]
-fn resume_theme_fetch() {
-    THEME_FETCH_ENABLED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn theme_fetch_cancelled() -> bool {
-    !THEME_FETCH_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Provenance du fichier audio : sans elle, impossible de re-vérifier qu'une
-/// musique mise en cache correspond encore réellement au jeu.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ThemeMetadata {
-    version: u32,
-    game_title: String,
-    match_title: String,
-    channel: String,
-    video_id: String,
-    source_url: String,
-    duration: Option<f64>,
-}
-
-#[derive(Debug, Clone)]
-struct ThemeCandidate {
-    video_id: String,
-    title: String,
-    channel: String,
-    duration: Option<f64>,
-    source_url: String,
-    score: u32,
-}
-
-fn theme_metadata_path(themes: &Path, game_id: &str) -> PathBuf {
-    themes.join(format!("{game_id}.json"))
-}
-
-fn read_theme_metadata(themes: &Path, game_id: &str) -> Option<ThemeMetadata> {
-    let bytes = fs::read(theme_metadata_path(themes, game_id)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn write_theme_metadata(
-    themes: &Path,
-    game_id: &str,
-    metadata: &ThemeMetadata,
-) -> Result<(), String> {
-    let path = theme_metadata_path(themes, game_id);
-    let temp = themes.join(format!("{game_id}.json.tmp"));
-    let bytes = serde_json::to_vec_pretty(metadata)
-        .map_err(|error| format!("métadonnées du thème illisibles: {error}"))?;
-    fs::write(&temp, bytes)
-        .map_err(|error| format!("écriture de {} impossible: {error}", temp.display()))?;
-    // Windows refuse le renommage par-dessus un fichier existant.
-    if path.exists() {
-        let _ = fs::remove_file(&path);
-    }
-    fs::rename(&temp, &path).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("installation de {} impossible: {error}", path.display())
-    })
-}
-
-/// Supprime le fichier audio, ses parties interrompues et le sidecar JSON.
-fn remove_theme_artifacts(themes: &Path, game_id: &str) {
-    let prefix = format!("{game_id}.");
-    let Ok(entries) = fs::read_dir(themes) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name == game_id || name.starts_with(&prefix) {
-            if let Err(error) = fs::remove_file(&path) {
-                eprintln!(
-                    "[thème] suppression de {} impossible: {error}",
-                    path.display()
-                );
-            }
-        }
-    }
-}
-
-fn cached_theme_is_valid(themes: &Path, game_id: &str, game_title: &str) -> bool {
-    let Some(audio) = existing_theme(themes, game_id) else {
-        return false;
-    };
-    let size = fs::metadata(&audio).map(|meta| meta.len()).unwrap_or(0);
-    if size < THEME_MIN_FILE_BYTES {
-        return false;
-    }
-    let Some(metadata) = read_theme_metadata(themes, game_id) else {
-        return false;
-    };
-    metadata.version == THEME_VALIDATION_VERSION
-        && validate_theme_candidate(
-            game_title,
-            &metadata.match_title,
-            &metadata.channel,
-            metadata.duration,
-        )
-        .is_some()
-}
-
-/// Minuscules, accents repliés, ponctuation retirée. Le contenu entre
-/// parenthèses est conservé : « DOOM (2016) » ne doit pas devenir « DOOM ».
-fn normalize_theme_text(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len());
-    let mut pending_space = false;
-    for character in raw.chars() {
-        // Les apostrophes sont supprimées sans espace : « Assassin's » et
-        // « Assassins » doivent produire la même clé de comparaison.
-        if matches!(character, '\'' | '\u{2019}' | '\u{02BC}' | '`') {
-            continue;
-        }
-        let folded = fold_latin(character.to_lowercase().next().unwrap_or(character));
-        if folded.is_alphanumeric() {
-            if pending_space && !output.is_empty() {
-                output.push(' ');
-            }
-            output.push(folded);
-            pending_space = false;
-        } else {
-            pending_space = true;
-        }
-    }
-    output
-}
-
-/// Repli ASCII des accents latins courants : « Ragnarök » et « Ragnarok »
-/// doivent produire le même titre comparable.
-fn fold_latin(character: char) -> char {
-    match character {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'č' => 'c',
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' => 'e',
-        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => 'i',
-        'ñ' | 'ń' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
-        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
-        'ý' | 'ÿ' => 'y',
-        'ß' => 's',
-        'æ' => 'a',
-        'œ' => 'o',
-        _ => character,
-    }
-}
-
-fn squash_spaces(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Éditions commerciales retirées du titre du jeu : « GOTY », « Definitive
-/// Edition », etc. ne doivent pas empêcher de reconnaître la bande-son.
-const THEME_EDITION_SUFFIXES: [&str; 14] = [
-    "game of the year edition",
-    "game of the year",
-    "goty edition",
-    "goty",
-    "definitive edition",
-    "complete edition",
-    "deluxe edition",
-    "ultimate edition",
-    "enhanced edition",
-    "special edition",
-    "collector s edition",
-    "gold edition",
-    "anniversary edition",
-    "legendary edition",
-];
-
-fn strip_editions(normalized: &str) -> String {
-    let mut text = format!(" {normalized} ");
-    loop {
-        let mut changed = false;
-        for suffix in THEME_EDITION_SUFFIXES {
-            let needle = format!(" {suffix} ");
-            if text.contains(&needle) {
-                text = text.replace(&needle, " ");
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    squash_spaces(&text)
-}
-
-/// Résultats sans rapport avec une bande-son officielle.
-const BLOCKED_TERMS: [&str; 20] = [
-    "cover",
-    "remix",
-    "nightcore",
-    "8 bit",
-    "8bit",
-    "piano",
-    "gameplay",
-    "review",
-    "trailer",
-    "reaction",
-    "karaoke",
-    "parody",
-    "fan made",
-    "fanmade",
-    "mashup",
-    "medley",
-    "slowed",
-    "reverb",
-    "bass boosted",
-    "type beat",
-];
-
-fn has_blocked_term(normalized: &str) -> bool {
-    if normalized.is_empty() {
-        return false;
-    }
-    let padded = format!(" {normalized} ");
-    BLOCKED_TERMS
-        .iter()
-        .any(|term| padded.contains(&format!(" {term} ")))
-}
-
-/// Marqueurs acceptés, du plus spécifique au plus générique. « theme » seul
-/// n'est volontairement pas accepté : trop souvent utilisé par des reprises.
-const OFFICIAL_MARKERS: [&[&str]; 9] = [
-    &["original", "soundtrack"],
-    &["official", "soundtrack"],
-    &["original", "game", "soundtrack"],
-    &["soundtrack"],
-    &["ost"],
-    &["main", "menu", "theme"],
-    &["main", "theme"],
-    &["theme", "music"],
-    &["title", "theme"],
-];
-
-const SUBJECT_FILLERS: [&str; 15] = [
-    "official",
-    "video",
-    "audio",
-    "ps4",
-    "ps5",
-    "playstation",
-    "pc",
-    "steam",
-    "hd",
-    "4k",
-    "hq",
-    "full",
-    "album",
-    "version",
-    "edition",
-];
-
-fn find_official_marker(tokens: &[String]) -> Option<(usize, &'static [&'static str])> {
-    let mut best: Option<(usize, usize, &'static [&'static str])> = None;
-    for index in 0..tokens.len() {
-        for marker in OFFICIAL_MARKERS.iter().copied() {
-            if index + marker.len() > tokens.len() {
-                continue;
-            }
-            let matches = marker
-                .iter()
-                .zip(&tokens[index..])
-                .all(|(needle, token)| token.as_str() == *needle);
-            if !matches {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((best_index, best_len, _)) => {
-                    index < best_index || (index == best_index && marker.len() > best_len)
-                }
-            };
-            if better {
-                best = Some((index, marker.len(), marker));
-            }
-        }
-    }
-    best.map(|(index, _, marker)| (index, marker))
-}
-
-/// Seuil élevé obligatoire : titre exact (éditions retirées), marqueur officiel,
-/// aucun mot-clé parasite, durée plausible. Le score départage les sources.
-fn validate_theme_candidate(
-    game_title: &str,
-    candidate_title: &str,
-    channel: &str,
-    duration: Option<f64>,
-) -> Option<u32> {
-    let game_base = strip_editions(&normalize_theme_text(game_title));
-    if game_base.is_empty() {
-        return None;
-    }
-
-    let title = normalize_theme_text(candidate_title);
-    let channel_normalized = normalize_theme_text(channel);
-    if title.is_empty() || has_blocked_term(&title) || has_blocked_term(&channel_normalized) {
-        return None;
-    }
-
-    let duration = duration?;
-    if !(THEME_MIN_DURATION..=THEME_MAX_DURATION).contains(&duration) {
-        return None;
-    }
-
-    let tokens: Vec<String> = title.split_whitespace().map(str::to_string).collect();
-    let (marker_index, marker) = find_official_marker(&tokens)?;
-    let subject = tokens[..marker_index]
-        .iter()
-        .map(String::as_str)
-        .filter(|token| !SUBJECT_FILLERS.contains(token))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    // Correspondance stricte : ni titre partiel, ni suffixe supplémentaire
-    // (DOOM ne doit pas accepter DOOM Eternal, et inversement).
-    if subject.is_empty() || subject != game_base {
-        return None;
-    }
-
-    let mut score = 60;
-    if marker
-        .iter()
-        .any(|token| *token == "soundtrack" || *token == "ost")
-    {
-        score += 10;
-    }
-    if title.split_whitespace().any(|token| token == "official") {
-        score += 5;
-    }
-    if channel_normalized.split_whitespace().any(|token| {
-        matches!(
-            token,
-            "soundtrack" | "ost" | "official" | "records" | "topic" | "music"
-        )
-    }) {
-        score += 15;
-    }
-    if (60.0..=420.0).contains(&duration) {
-        score += 5;
-    }
-
-    Some(score)
-}
-
-fn pick_best_theme(
-    game_title: &str,
-    candidates: &[ThemeCandidate],
-) -> Result<ThemeCandidate, &'static str> {
-    let mut scored: Vec<ThemeCandidate> = candidates
-        .iter()
-        .filter_map(|candidate| {
-            validate_theme_candidate(
-                game_title,
-                &candidate.title,
-                &candidate.channel,
-                candidate.duration,
-            )
-            .map(|score| ThemeCandidate {
-                score,
-                ..candidate.clone()
-            })
-        })
-        .collect();
-
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| left.video_id.cmp(&right.video_id))
-    });
-
-    let best = scored
-        .first()
-        .ok_or("aucun résultat ne correspond exactement au titre du jeu")?;
-    if best.score < THEME_MIN_CONFIDENCE {
-        return Err("score de confiance insuffisant");
-    }
-    if scored
-        .get(1)
-        .is_some_and(|second| best.score.saturating_sub(second.score) < 10)
-    {
-        return Err("correspondance ambiguë entre plusieurs résultats");
-    }
-    Ok(best.clone())
-}
-
-#[cfg(target_os = "windows")]
-fn yt_dlp_name() -> &'static str {
-    "yt-dlp.exe"
-}
-
-#[cfg(not(target_os = "windows"))]
-fn yt_dlp_name() -> &'static str {
-    "yt-dlp"
-}
-
-/// `yt-dlp` local (téléchargé par le launcher) ou présent dans le PATH.
-fn find_yt_dlp(app: &tauri::AppHandle) -> Option<PathBuf> {
-    if let Ok(local) = app.path().app_data_dir() {
-        let candidate = local.join(YTDLP_DIR).join(yt_dlp_name());
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(yt_dlp_name()))
-        .find(|candidate| candidate.is_file())
-}
-
-/// Installe `yt-dlp` dans `app_data_dir()/bin/` s'il n'est disponible nulle part.
-async fn ensure_yt_dlp(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    if let Some(found) = find_yt_dlp(app) {
-        return Ok(found);
-    }
-
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir indisponible: {e}"))?
-        .join(YTDLP_DIR);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("création de {} impossible: {e}", dir.display()))?;
-    let target = dir.join(yt_dlp_name());
-
-    let url = if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    };
-
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("ps4-launcher/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("client HTTP indisponible: {e}"))?;
-
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("téléchargement de yt-dlp impossible: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("yt-dlp: HTTP {}", response.status()));
-    }
-    // Lecture par blocs : une pause demandée pendant l'installation coupe le
-    // réseau au lieu d'attendre la fin du téléchargement complet.
-    const MAX_YT_DLP_BYTES: usize = 256 * 1024 * 1024;
-    let mut bytes = Vec::with_capacity(4 * 1024 * 1024);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("lecture de yt-dlp impossible: {e}"))?
-    {
-        if theme_fetch_cancelled() {
-            return Err("thème: téléchargement annulé".to_string());
-        }
-        if bytes.len().saturating_add(chunk.len()) > MAX_YT_DLP_BYTES {
-            return Err("yt-dlp: téléchargement anormalement volumineux".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if theme_fetch_cancelled() {
-        return Err("thème: téléchargement annulé".to_string());
-    }
-
-    // Téléchargement dans un fichier temporaire, puis renommage atomique : un
-    // binaire tronqué (réseau coupé) ne remplace jamais une installation saine.
-    const MIN_YT_DLP_BYTES: u64 = 1024 * 1024;
-    let tmp = dir.join("yt-dlp.tmp");
-    let _ = fs::remove_file(&tmp);
-    if bytes.len() as u64 <= MIN_YT_DLP_BYTES {
-        return Err(format!(
-            "yt-dlp: téléchargement incomplet ({} octets reçus)",
-            bytes.len()
-        ));
-    }
-    if let Err(error) = fs::write(&tmp, &bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("écriture de {} impossible: {error}", tmp.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = match fs::metadata(&tmp) {
-            Ok(metadata) => metadata.permissions(),
-            Err(error) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(format!("accès à {} impossible: {error}", tmp.display()));
-            }
-        };
-        permissions.set_mode(0o755);
-        if let Err(error) = fs::set_permissions(&tmp, permissions) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("chmod de {} impossible: {error}", tmp.display()));
-        }
-    }
-
-    // Windows refuse le renommage si la cible existe déjà.
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    if let Err(error) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "installation de {} impossible: {error}",
-            target.display()
-        ));
-    }
-
-    println!("[thème] yt-dlp installé dans {}", target.display());
-    Ok(target)
-}
-
-// Sous Windows, pas de fenêtre de console qui clignote par-dessus le jeu.
-fn hide_process_window(command: &mut std::process::Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = command;
-    }
-}
-
-/// Exécute yt-dlp sans pipe bloquant (sorties dans des fichiers temporaires),
-/// avec un contrôle de pause toutes les 100 ms : un jeu qui démarre tue
-/// immédiatement le téléchargement au lieu de le laisser tourner en fond.
-fn run_theme_command(mut command: std::process::Command) -> Result<std::process::Output, String> {
-    if theme_fetch_cancelled() {
-        return Err("thème: téléchargement annulé".to_string());
-    }
-
-    let serial = THEME_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!(
-        "ps4-launcher-theme-{}-{serial}",
-        std::process::id()
-    ));
-    let stdout_path = base.with_extension("out");
-    let stderr_path = base.with_extension("err");
-    let cleanup = || {
-        let _ = fs::remove_file(&stdout_path);
-        let _ = fs::remove_file(&stderr_path);
-    };
-
-    let stdout = match fs::File::create(&stdout_path) {
-        Ok(file) => file,
-        Err(error) => {
-            cleanup();
-            return Err(format!("fichier temporaire stdout impossible: {error}"));
-        }
-    };
-    let stderr = match fs::File::create(&stderr_path) {
-        Ok(file) => file,
-        Err(error) => {
-            cleanup();
-            return Err(format!("fichier temporaire stderr impossible: {error}"));
-        }
-    };
-    command.stdout(stdout).stderr(stderr);
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            cleanup();
-            return Err(format!("exécution de yt-dlp impossible: {error}"));
-        }
-    };
-
-    let status = loop {
-        if theme_fetch_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup();
-            return Err("thème: téléchargement annulé".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                cleanup();
-                return Err(format!("attente de yt-dlp impossible: {error}"));
-            }
-        }
-    };
-
-    let stdout = fs::read(&stdout_path).unwrap_or_default();
-    let stderr = fs::read(&stderr_path).unwrap_or_default();
-    cleanup();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct YtDlpEntry {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    uploader: Option<String>,
-    #[serde(default)]
-    duration: Option<f64>,
-    #[serde(default)]
-    live_status: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct YtDlpSearch {
-    entries: Option<Vec<YtDlpEntry>>,
-}
-
-fn merge_candidates(target: &mut Vec<ThemeCandidate>, incoming: Vec<ThemeCandidate>) {
-    for candidate in incoming {
-        if !target
-            .iter()
-            .any(|existing| existing.video_id == candidate.video_id)
-        {
-            target.push(candidate);
-        }
-    }
-}
-
-/// Recherche large (10 résultats) mais aucune sélection ici : tous les
-/// candidats sont renvoyés au validateur strict.
-fn search_theme_candidates(binary: &Path, query: &str) -> Result<Vec<ThemeCandidate>, String> {
-    let mut command = std::process::Command::new(binary);
-    command
-        .arg("--no-playlist")
-        .arg("--flat-playlist")
-        .arg("--dump-single-json")
-        .arg("--no-warnings")
-        .arg("--socket-timeout")
-        .arg("20")
-        .arg(format!("ytsearch{THEME_SEARCH_RESULTS}:{query}"));
-    hide_process_window(&mut command);
-
-    let output = run_theme_command(command)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .chars()
-            .take(400)
-            .collect::<String>();
-        return Err(if stderr.is_empty() {
-            format!("recherche yt-dlp échouée ({})", output.status)
-        } else {
-            stderr
-        });
-    }
-
-    let parsed: YtDlpSearch = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("réponse yt-dlp illisible: {error}"))?;
-
-    let mut candidates = Vec::new();
-    for entry in parsed.entries.unwrap_or_default() {
-        let Some(id) = entry.id.filter(|id| !id.trim().is_empty()) else {
-            continue;
-        };
-        let Some(title) = entry.title else {
-            continue;
-        };
-        if entry
-            .live_status
-            .as_deref()
-            .is_some_and(|status| status != "not_live")
-        {
-            continue;
-        }
-        let channel = entry.channel.or(entry.uploader).unwrap_or_default();
-        candidates.push(ThemeCandidate {
-            source_url: format!("https://www.youtube.com/watch?v={id}"),
-            video_id: id,
-            title,
-            channel,
-            duration: entry.duration,
-            score: 0,
-        });
-    }
-    Ok(candidates)
-}
-
-fn download_theme(
-    binary: &Path,
-    themes: &Path,
-    game_id: &str,
-    candidate: &ThemeCandidate,
-) -> Result<PathBuf, String> {
-    remove_theme_artifacts(themes, game_id);
-    let output_path = themes.join(format!("{game_id}.%(ext)s"));
-    let mut command = std::process::Command::new(binary);
-    command
-        .arg("--no-playlist")
-        .arg("--no-warnings")
-        .arg("--no-progress")
-        .arg("--socket-timeout")
-        .arg("20")
-        .arg("--retries")
-        .arg("2")
-        .arg("-f")
-        .arg("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio")
-        .arg("-o")
-        .arg(&output_path)
-        .arg(&candidate.source_url);
-    hide_process_window(&mut command);
-
-    let output = match run_theme_command(command) {
-        Ok(output) => output,
-        Err(error) => {
-            remove_theme_artifacts(themes, game_id);
-            return Err(error);
-        }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .chars()
-            .take(400)
-            .collect::<String>();
-        remove_theme_artifacts(themes, game_id);
-        return Err(if stderr.is_empty() {
-            format!("téléchargement yt-dlp échoué ({})", output.status)
-        } else {
-            stderr
-        });
-    }
-
-    let Some(path) = existing_theme(themes, game_id) else {
-        remove_theme_artifacts(themes, game_id);
-        return Err("yt-dlp n'a produit aucun format audio lisible".to_string());
-    };
-    let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    if size < THEME_MIN_FILE_BYTES {
-        remove_theme_artifacts(themes, game_id);
-        return Err(format!("fichier audio invalide ou tronqué ({size} octets)"));
-    }
-    Ok(path)
-}
-
-/// Musique de thème d'un jeu : cache re-validé, sinon recherche YouTube
-/// strictement filtrée. Aucun fichier n'est conservé si la correspondance
-/// n'atteint pas le seuil de confiance.
-#[tauri::command]
-async fn fetch_game_theme_auto(
-    app: tauri::AppHandle,
-    game_id: String,
-    game_title: String,
-) -> Result<String, String> {
-    if game_id.trim().is_empty() {
-        return Err("identifiant de jeu manquant".to_string());
-    }
-    let themes = themes_dir(&app)?;
-
-    if existing_theme(&themes, &game_id).is_some() {
-        if cached_theme_is_valid(&themes, &game_id, &game_title) {
-            if let Some(existing) = existing_theme(&themes, &game_id) {
-                return Ok(existing.to_string_lossy().to_string());
-            }
-        }
-        // Ancien cache sans provenance, ou musique devenue non conforme : on
-        // la supprime avant toute nouvelle recherche.
-        eprintln!("[thème] cache non conforme purgé pour « {game_title} »");
-        remove_theme_artifacts(&themes, &game_id);
-    } else {
-        // Sidecar ou fichier partiel laissé par une tentative interrompue.
-        remove_theme_artifacts(&themes, &game_id);
-    }
-
-    if theme_fetch_cancelled() {
-        return Err("thème: téléchargement annulé".to_string());
-    }
-
-    let binary = ensure_yt_dlp(&app).await?;
-    if theme_fetch_cancelled() {
-        return Err("thème: téléchargement annulé".to_string());
-    }
-
-    let queries = [
-        format!("{game_title} original soundtrack"),
-        format!("{game_title} main theme"),
-    ];
-    let mut candidates = Vec::new();
-    let mut last_error = String::new();
-
-    for query in queries {
-        if theme_fetch_cancelled() {
-            return Err("thème: téléchargement annulé".to_string());
-        }
-        let binary_for_task = binary.clone();
-        let query_for_task = query.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            search_theme_candidates(&binary_for_task, &query_for_task)
-        })
-        .await
-        .map_err(|error| format!("tâche yt-dlp interrompue: {error}"))?;
-
-        match result {
-            Ok(found) => merge_candidates(&mut candidates, found),
-            Err(error) => {
-                last_error = error;
-                eprintln!("[thème] recherche pour « {game_title} »: {last_error}");
-            }
-        }
-    }
-
-    if theme_fetch_cancelled() {
-        return Err("thème: téléchargement annulé".to_string());
-    }
-
-    let best = match pick_best_theme(&game_title, &candidates) {
-        Ok(best) => best,
-        Err(reason) => {
-            return Err(if last_error.is_empty() {
-                format!("aucune bande-son fiable pour « {game_title} » : {reason}")
-            } else {
-                format!("aucune bande-son fiable pour « {game_title} » : {reason} ({last_error})")
-            });
-        }
-    };
-
-    eprintln!(
-        "[thème] « {game_title} » → « {} » ({}, score {})",
-        best.title, best.channel, best.score
-    );
-
-    let binary_for_task = binary.clone();
-    let themes_for_task = themes.clone();
-    let id_for_task = game_id.clone();
-    let candidate_for_task = best.clone();
-    let downloaded = tauri::async_runtime::spawn_blocking(move || {
-        download_theme(
-            &binary_for_task,
-            &themes_for_task,
-            &id_for_task,
-            &candidate_for_task,
-        )
-    })
-    .await
-    .map_err(|error| format!("tâche yt-dlp interrompue: {error}"))?;
-
-    let path = downloaded?;
-    // Un jeu a pu démarrer pendant le téléchargement : on ne conserve pas un
-    // fichier obtenu après la demande de pause.
-    if theme_fetch_cancelled() {
-        remove_theme_artifacts(&themes, &game_id);
-        return Err("thème: téléchargement annulé".to_string());
-    }
-    let metadata = ThemeMetadata {
-        version: THEME_VALIDATION_VERSION,
-        game_title: game_title.clone(),
-        match_title: best.title,
-        channel: best.channel,
-        video_id: best.video_id,
-        source_url: best.source_url,
-        duration: best.duration,
-    };
-    if let Err(error) = write_theme_metadata(&themes, &game_id, &metadata) {
-        remove_theme_artifacts(&themes, &game_id);
-        return Err(error);
-    }
-    Ok(path.to_string_lossy().to_string())
-}
-
-/// Enregistre (ou efface) le chemin de la musique de thème d'un jeu.
-#[tauri::command]
-fn set_game_theme_audio(
-    app: tauri::AppHandle,
-    game_id: String,
-    theme_audio_path: Option<String>,
-) -> Result<Vec<Game>, String> {
-    if let Some(path) = theme_audio_path.as_deref() {
-        let themes = themes_dir(&app)?;
-        let root = themes
-            .canonicalize()
-            .map_err(|error| format!("dossier des thèmes introuvable: {error}"))?;
-        let file = PathBuf::from(path)
-            .canonicalize()
-            .map_err(|error| format!("thème introuvable: {error}"))?;
-        if !file.starts_with(&root) {
-            return Err("chemin de thème hors du dossier autorisé".to_string());
-        }
-    }
-
-    let mut games = load_games(&app)?;
-    if let Some(game) = games.iter_mut().find(|game| game.id == game_id) {
-        game.theme_audio_path = theme_audio_path;
-    }
-    save_games(&app, &games)?;
-    Ok(games)
-}
-
-/// Supprime le fichier de thème (et sa provenance) d'un jeu et oublie son
-/// chemin : la prochaine génération repart d'une recherche neuve.
-#[tauri::command]
-fn clear_game_theme(app: tauri::AppHandle, game_id: String) -> Result<Vec<Game>, String> {
-    let themes = themes_dir(&app)?;
-    remove_theme_artifacts(&themes, &game_id);
-
-    let mut games = load_games(&app)?;
-    if let Some(game) = games.iter_mut().find(|game| game.id == game_id) {
-        game.theme_audio_path = None;
-    }
-    save_games(&app, &games)?;
-    Ok(games)
-}
-
-/// Purge les caches audio antérieurs au durcissement des règles, les fichiers
-/// sans provenance et les associations devenues invalides. Ne touche jamais au
-/// réseau : appelé au démarrage, avant la file de téléchargement.
-#[tauri::command]
-fn revalidate_game_themes(app: tauri::AppHandle) -> Result<Vec<Game>, String> {
-    let themes = themes_dir(&app)?;
-    let mut games = load_games(&app)?;
-    let mut changed = false;
-
-    for game in games.iter_mut() {
-        let Some(path) = existing_theme(&themes, &game.id) else {
-            let had_path = game.theme_audio_path.take().is_some();
-            changed |= had_path;
-            // Supprime un sidecar orphelin ou un fichier partiel.
-            remove_theme_artifacts(&themes, &game.id);
-            continue;
-        };
-
-        if !cached_theme_is_valid(&themes, &game.id, &game.title) {
-            eprintln!("[thème] cache invalide purgé pour « {} »", game.title);
-            remove_theme_artifacts(&themes, &game.id);
-            if game.theme_audio_path.take().is_some() {
-                changed = true;
-            }
-            continue;
-        }
-
-        let path = path.to_string_lossy().to_string();
-        if game.theme_audio_path.as_deref() != Some(path.as_str()) {
-            game.theme_audio_path = Some(path);
-            changed = true;
-        }
-    }
-
-    if changed {
-        save_games(&app, &games)?;
-    }
-    Ok(games)
-}
-
-/// Supprime tous les fichiers dont le nom, sans extension, vaut `stem`.
-fn remove_cache_files(directory: &Path, stem: &str) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let matches = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == stem);
-        if matches {
-            if let Err(error) = fs::remove_file(&path) {
-                eprintln!(
-                    "[cache] suppression de {} impossible: {error}",
-                    path.display()
-                );
-            }
-        }
-    }
-}
-
-/// Nettoie le thème audio et l'icône locale d'un jeu retiré de la bibliothèque.
-fn remove_game_cache(app: &tauri::AppHandle, game_id: &str) {
-    let Ok(data_dir) = app.path().app_data_dir() else {
-        return;
-    };
-    remove_theme_artifacts(&data_dir.join(THEMES_DIR), game_id);
-    if let Ok(file) = icon_file(game_id) {
-        if let Some(stem) = Path::new(&file).file_stem().and_then(|name| name.to_str()) {
-            remove_cache_files(&data_dir.join(ICONS_DIR), stem);
-        }
-    }
-}
-
-/// Purge un dossier de cache de tous les fichiers dont l'identifiant n'est plus
-/// présent dans `games.json`.
-fn cleanup_cache_dir(directory: &Path, allowed: &HashSet<String>) -> Result<(), String> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "lecture de {} impossible: {error}",
-                directory.display()
-            ));
-        }
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if allowed.contains(stem) {
-            continue;
-        }
-        if let Err(error) = fs::remove_file(&path) {
-            eprintln!(
-                "[cache] suppression de {} impossible: {error}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Supprime les thèmes audio et icônes dont le jeu n'existe plus.
-#[tauri::command]
-fn cleanup_orphan_cache(app: tauri::AppHandle) -> Result<(), String> {
-    let games = load_games(&app)?;
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir indisponible: {e}"))?;
-
-    let theme_ids: HashSet<String> = games.iter().map(|game| game.id.clone()).collect();
-    let icon_ids: HashSet<String> = games
-        .iter()
-        .filter_map(|game| {
-            let file = icon_file(&game.id).ok()?;
-            Path::new(&file)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_string)
-        })
-        .collect();
-
-    cleanup_cache_dir(&data_dir.join(THEMES_DIR), &theme_ids)?;
-    cleanup_cache_dir(&data_dir.join(ICONS_DIR), &icon_ids)?;
-    Ok(())
 }
 
 /// Entrée proposée par le scan d'un dossier : le front coche celles à garder.
@@ -3748,616 +3066,6 @@ fn scan_games_directory(
     Ok(found)
 }
 
-/* ────────── Détection des jeux déjà installés (Steam / Epic / GOG) ────────── */
-
-/// Entrée proposée par la détection automatique : le front coche celles à
-/// importer, comme pour le scan manuel d'un dossier.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DetectedGame {
-    path: String,
-    title: String,
-    platform: String,
-    steam_appid: Option<String>,
-}
-
-/// Détecte les jeux des launchers installés, puis écarte les doublons et ceux
-/// déjà présents dans `games.json`.
-#[tauri::command]
-async fn detect_installed_pc_games(app: tauri::AppHandle) -> Result<Vec<DetectedGame>, String> {
-    let known: Vec<String> = load_games(&app)
-        .map(|games| {
-            games
-                .into_iter()
-                .map(|game| game.exe_path.to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let detected = tauri::async_runtime::spawn_blocking(detect_installed_games)
-        .await
-        .map_err(|error| format!("détection interrompue: {error}"))??;
-
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut found: Vec<DetectedGame> = detected
-        .into_iter()
-        .filter(|game| {
-            let key = game.path.to_ascii_lowercase();
-            if key.is_empty() || known.contains(&key) {
-                return false;
-            }
-            seen.insert(key)
-        })
-        .collect();
-    found.sort_by_key(|game| game.title.to_ascii_lowercase());
-    Ok(found)
-}
-
-#[cfg(target_os = "windows")]
-fn detect_installed_games() -> Result<Vec<DetectedGame>, String> {
-    let mut found = Vec::new();
-    found.extend(detect_steam_games());
-    found.extend(detect_epic_games());
-    found.extend(detect_gog_games());
-    Ok(found)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn detect_installed_games() -> Result<Vec<DetectedGame>, String> {
-    Ok(detect_application_bundles())
-}
-
-/// `.app` de `~/Applications` et `/Applications` : simulation de développement
-/// hors Windows, les launchers Steam / Epic / GOG n'existant pas sur macOS.
-#[cfg(not(target_os = "windows"))]
-const MAC_NON_GAME_APPS: [&str; 23] = [
-    "activity monitor",
-    "app store",
-    "calculator",
-    "calendar",
-    "discord",
-    "epic games launcher",
-    "facetime",
-    "finder",
-    "firefox",
-    "gog galaxy",
-    "google chrome",
-    "iterm",
-    "mail",
-    "music",
-    "notes",
-    "safari",
-    "slack",
-    "spotify",
-    "steam",
-    "terminal",
-    "visual studio code",
-    "xcode",
-    "zoom",
-];
-
-#[cfg(not(target_os = "windows"))]
-fn detect_application_bundles() -> Vec<DetectedGame> {
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
-    }
-
-    let mut found = Vec::new();
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if !file_name.to_ascii_lowercase().ends_with(".app") {
-                continue;
-            }
-            let title = scan_title(&path, &path);
-            let lower = title.to_ascii_lowercase();
-            if MAC_NON_GAME_APPS.iter().any(|app| lower == *app) {
-                continue;
-            }
-            let Some(exe) = scan_executable(&path) else {
-                continue;
-            };
-            found.push(DetectedGame {
-                path: exe.to_string_lossy().to_string(),
-                title,
-                platform: "macos".to_string(),
-                steam_appid: None,
-            });
-        }
-    }
-    found
-}
-
-/* ────────────────────────────── Windows ────────────────────────────── */
-
-/// Jetons entre guillemets d'une ligne VDF/ACF, échappements `\\` et `\"`
-/// dépliés (les chemins Steam sont stockés avec des doubles antislashs).
-fn vdf_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars();
-
-    while let Some(character) = chars.next() {
-        match character {
-            '"' => {
-                if in_quotes {
-                    tokens.push(std::mem::take(&mut current));
-                }
-                in_quotes = !in_quotes;
-            }
-            '\\' if in_quotes => {
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-            }
-            _ if in_quotes => current.push(character),
-            _ => {}
-        }
-    }
-    tokens
-}
-
-fn vdf_value(content: &str, key: &str) -> Option<String> {
-    content.lines().find_map(|line| {
-        let tokens = vdf_tokens(line);
-        (tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case(key)).then(|| tokens[1].clone())
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn vdf_quoted_values(content: &str, key: &str) -> Vec<String> {
-    content
-        .lines()
-        .filter_map(|line| {
-            let tokens = vdf_tokens(line);
-            (tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case(key)).then(|| tokens[1].clone())
-        })
-        .collect()
-}
-
-#[cfg(target_os = "windows")]
-fn steam_path_from_registry() -> Option<PathBuf> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
-
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags("Software\\Valve\\Steam", KEY_READ)
-        .ok()?;
-    let path: String = key.get_value("SteamPath").ok()?;
-    let path = path.trim();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-/// Racines Steam : installation standard 32/64 bits + chemin du registre.
-#[cfg(target_os = "windows")]
-fn steam_install_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
-        if let Some(base) = std::env::var_os(variable) {
-            let candidate = PathBuf::from(base).join("Steam");
-            if candidate.join("steamapps").is_dir() {
-                roots.push(candidate);
-            }
-        }
-    }
-    if let Some(from_registry) = steam_path_from_registry() {
-        if from_registry.join("steamapps").is_dir()
-            && !roots.iter().any(|root| root == &from_registry)
-        {
-            roots.push(from_registry);
-        }
-    }
-    roots
-}
-
-/// Toutes les bibliothèques déclarées dans `libraryfolders.vdf`, plus la racine
-/// d'installation elle-même (elle n'y figure pas toujours).
-#[cfg(target_os = "windows")]
-fn steam_library_roots(steam_root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![steam_root.to_path_buf()];
-    let vdf = steam_root.join("steamapps").join("libraryfolders.vdf");
-    let Ok(content) = fs::read_to_string(&vdf) else {
-        return roots;
-    };
-
-    // Format récent : "path" "D:\\SteamLibrary". Format historique : "1" "D:\\SteamLibrary".
-    let mut libraries = vdf_quoted_values(&content, "path");
-    for line in content.lines() {
-        let tokens = vdf_tokens(line);
-        if tokens.len() >= 2 && tokens[0].parse::<u32>().is_ok() {
-            libraries.push(tokens[1].clone());
-        }
-    }
-
-    for value in libraries {
-        let candidate = PathBuf::from(value);
-        // Le VDF référence la racine de la bibliothèque, parfois son steamapps.
-        let candidate = if candidate
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
-        {
-            candidate
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or(candidate)
-        } else {
-            candidate
-        };
-        if candidate.join("steamapps").is_dir() && !roots.iter().any(|root| root == &candidate) {
-            roots.push(candidate);
-        }
-    }
-    roots
-}
-
-#[cfg(target_os = "windows")]
-fn detect_steam_games() -> Vec<DetectedGame> {
-    let mut found = Vec::new();
-    for steam_root in steam_install_roots() {
-        for library in steam_library_roots(&steam_root) {
-            let steamapps = library.join("steamapps");
-            let Ok(entries) = fs::read_dir(&steamapps) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if !file_name.starts_with("appmanifest_") || !file_name.ends_with(".acf") {
-                    continue;
-                }
-                let Ok(content) = fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                let appid = vdf_value(&content, "appid").unwrap_or_default();
-                let title = vdf_value(&content, "name").unwrap_or_default();
-                let Some(installdir) = vdf_value(&content, "installdir") else {
-                    continue;
-                };
-                let installdir = installdir.trim();
-                if installdir.is_empty() {
-                    continue;
-                }
-                let install = steamapps.join("common").join(installdir);
-                let Some(exe) = find_main_executable(&install) else {
-                    continue;
-                };
-                found.push(DetectedGame {
-                    path: exe.to_string_lossy().to_string(),
-                    title: if title.trim().is_empty() {
-                        derive_title(&exe, &install)
-                    } else {
-                        title.trim().to_string()
-                    },
-                    platform: "steam".to_string(),
-                    steam_appid: (!appid.trim().is_empty()).then(|| appid.trim().to_string()),
-                });
-            }
-        }
-    }
-    found
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Deserialize)]
-struct EpicManifest {
-    #[serde(rename = "DisplayName", default)]
-    display_name: String,
-    #[serde(rename = "InstallLocation", default)]
-    install_location: String,
-    #[serde(rename = "LaunchExecutable", default)]
-    launch_executable: String,
-}
-
-#[cfg(target_os = "windows")]
-fn detect_epic_games() -> Vec<DetectedGame> {
-    let manifests = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("Epic")
-        .join("EpicGamesLauncher")
-        .join("Data")
-        .join("Manifests");
-
-    let Ok(entries) = fs::read_dir(&manifests) else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".item")
-        {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<EpicManifest>(&content) else {
-            continue;
-        };
-
-        let install = PathBuf::from(manifest.install_location.trim());
-        if manifest.install_location.trim().is_empty() || !install.is_dir() {
-            continue;
-        }
-
-        let executable = manifest.launch_executable.trim();
-        let exe = if executable.is_empty() {
-            find_main_executable(&install)
-        } else {
-            let candidate = PathBuf::from(executable);
-            let candidate = if candidate.is_absolute() {
-                candidate
-            } else {
-                install.join(candidate)
-            };
-            candidate
-                .is_file()
-                .then_some(candidate)
-                .or_else(|| find_main_executable(&install))
-        };
-        let Some(exe) = exe else {
-            continue;
-        };
-
-        let title = manifest.display_name.trim();
-        found.push(DetectedGame {
-            path: exe.to_string_lossy().to_string(),
-            title: if title.is_empty() {
-                derive_title(&exe, &install)
-            } else {
-                title.to_string()
-            },
-            platform: "epic".to_string(),
-            steam_appid: find_steam_appid(&install),
-        });
-    }
-    found
-}
-
-#[cfg(target_os = "windows")]
-fn detect_gog_games() -> Vec<DetectedGame> {
-    let mut found = detect_gog_registry();
-    // Certaines installations ne sont plus référencées au registre : les
-    // fichiers `goggame-*.info` restent une source fiable.
-    found.extend(detect_gog_info_files());
-    found
-}
-
-#[cfg(target_os = "windows")]
-fn detect_gog_registry() -> Vec<DetectedGame> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
-
-    let Ok(container) = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey_with_flags(r"SOFTWARE\WOW6432Node\GOG.com\Games", KEY_READ)
-    else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-    for key_name in container.enum_keys().flatten() {
-        let Ok(key) = container.open_subkey(&key_name) else {
-            continue;
-        };
-        let title: String = key.get_value("gameName").unwrap_or_default();
-        let install: String = key.get_value("path").unwrap_or_default();
-        let executable: String = key.get_value("exe").unwrap_or_default();
-
-        let install = install.trim().trim_matches('"');
-        if install.is_empty() {
-            continue;
-        }
-        let install = PathBuf::from(install);
-        if !install.is_dir() {
-            continue;
-        }
-
-        let executable = executable.trim().trim_matches('"');
-        let exe = if executable.is_empty() {
-            find_main_executable(&install)
-        } else {
-            let candidate = PathBuf::from(executable);
-            let candidate = if candidate.is_absolute() {
-                candidate
-            } else {
-                install.join(candidate)
-            };
-            candidate
-                .is_file()
-                .then_some(candidate)
-                .or_else(|| find_main_executable(&install))
-        };
-        let Some(exe) = exe else {
-            continue;
-        };
-
-        found.push(DetectedGame {
-            path: exe.to_string_lossy().to_string(),
-            title: if title.trim().is_empty() {
-                derive_title(&exe, &install)
-            } else {
-                title.trim().to_string()
-            },
-            platform: "gog".to_string(),
-            steam_appid: find_steam_appid(&install),
-        });
-    }
-    found
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Deserialize)]
-struct GogInfo {
-    #[serde(default)]
-    name: String,
-    #[serde(default, rename = "playTasks")]
-    play_tasks: Vec<GogPlayTask>,
-}
-
-#[cfg(target_os = "windows")]
-#[derive(Deserialize)]
-struct GogPlayTask {
-    #[serde(default, rename = "type")]
-    kind: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default, rename = "isPrimary")]
-    is_primary: bool,
-}
-
-#[cfg(target_os = "windows")]
-fn detect_gog_info_files() -> Vec<DetectedGame> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
-        if let Some(base) = std::env::var_os(variable) {
-            let base = PathBuf::from(base);
-            roots.push(base.join("GOG Galaxy").join("Games"));
-            roots.push(base.join("GOG.com").join("Games"));
-            roots.push(base.join("GOG Games"));
-        }
-    }
-    roots.push(PathBuf::from(r"C:\GOG Games"));
-    roots.push(PathBuf::from(r"C:\Program Files (x86)\GOG Games"));
-
-    let mut found = Vec::new();
-    for root in roots {
-        scan_gog_infos(&root, 0, &mut found);
-    }
-    found
-}
-
-#[cfg(target_os = "windows")]
-fn scan_gog_infos(dir: &Path, depth: usize, found: &mut Vec<DetectedGame>) {
-    if depth > 2 || !dir.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_gog_infos(&path, depth + 1, found);
-            continue;
-        }
-        let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if !file_name.starts_with("goggame-") || !file_name.ends_with(".info") {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(info) = serde_json::from_str::<GogInfo>(&content) else {
-            continue;
-        };
-
-        let task = info
-            .play_tasks
-            .iter()
-            .find(|task| task.kind.eq_ignore_ascii_case("FileTask") && task.is_primary)
-            .or_else(|| {
-                info.play_tasks
-                    .iter()
-                    .find(|task| task.kind.eq_ignore_ascii_case("FileTask"))
-            });
-        let Some(task) = task else {
-            continue;
-        };
-        let executable = task.path.trim();
-        if executable.is_empty() {
-            continue;
-        }
-
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let exe = parent.join(executable);
-        if !exe.is_file() {
-            continue;
-        }
-
-        found.push(DetectedGame {
-            path: exe.to_string_lossy().to_string(),
-            title: if info.name.trim().is_empty() {
-                derive_title(&exe, parent)
-            } else {
-                info.name.trim().to_string()
-            },
-            platform: "gog".to_string(),
-            steam_appid: find_steam_appid(parent),
-        });
-    }
-}
-
-/// Exécutable principal d'un dossier de jeu : parcours de deux niveaux, les
-/// utilitaires (`unins000`, `UnityCrashHandler`, `redist`, `dxsetup`…) écartés.
-#[cfg(target_os = "windows")]
-fn find_main_executable(root: &Path) -> Option<PathBuf> {
-    if !root.is_dir() {
-        return None;
-    }
-
-    let mut candidates: Vec<(u16, PathBuf)> = Vec::new();
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                if depth < 2 {
-                    pending.push((path, depth + 1));
-                }
-                continue;
-            }
-
-            let lower = file_name.to_ascii_lowercase();
-            if !lower.ends_with(".exe") || scan_is_ignored(&file_name) {
-                continue;
-            }
-            if lower.contains("setup")
-                || lower.contains("install")
-                || lower.contains("unins")
-                || lower.contains("launcher")
-            {
-                continue;
-            }
-
-            candidates.push((executable_score(&file_name, depth), path));
-        }
-    }
-
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-    candidates.into_iter().next().map(|(_, path)| path)
-}
-
-#[cfg(target_os = "windows")]
-fn executable_score(name: &str, depth: usize) -> u16 {
-    let lower = name.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
-    let mut score = (depth as u16) * 10;
-    if GENERIC_STEMS
-        .iter()
-        .any(|generic| generic.eq_ignore_ascii_case(stem))
-    {
-        score += 6;
-    }
-    if lower.contains("helper") || lower.contains("crash") || lower.contains("report") {
-        score += 5;
-    }
-    score
-}
-
 #[tauri::command]
 fn add_game(app: tauri::AppHandle, exe_path: String) -> Result<Vec<Game>, String> {
     let exe = PathBuf::from(exe_path.trim());
@@ -4435,7 +3143,7 @@ fn remove_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
     let mut games = load_games(&app)?;
     games.retain(|g| g.id != id);
     save_games(&app, &games)?;
-    remove_game_cache(&app, &id);
+    themes::remove_game_cache(&app, &id);
     Ok(games)
 }
 
@@ -4465,6 +3173,44 @@ impl Drop for LaunchLockGuard {
     }
 }
 
+/// Données extraites d'un jeu juste avant son lancement.
+#[derive(Debug)]
+struct PreparedLaunch {
+    exe: PathBuf,
+    title: String,
+    args: Vec<String>,
+}
+
+/// Prépare la bibliothèque pour un lancement : date la partie, extrait la
+/// cible et les arguments, puis remonte le jeu en première position. Comme sur
+/// PS4, le dernier jeu lancé passe en tête de la bibliothèque (le Store
+/// permanent n'y figure pas : il apparaît juste à sa droite dans le ruban).
+/// L'ordre relatif des autres jeux est conservé.
+fn prepare_launch(
+    games: &mut Vec<Game>,
+    id: &str,
+    launched_at: u64,
+) -> Result<PreparedLaunch, String> {
+    let index = games
+        .iter()
+        .position(|game| game.id == id)
+        .ok_or_else(|| format!("jeu introuvable: {id}"))?;
+
+    games[index].last_played = Some(launched_at);
+    let game = &games[index];
+    let prepared = PreparedLaunch {
+        exe: PathBuf::from(&game.exe_path),
+        title: game.title.clone(),
+        args: parse_launch_options(&game.launch_options),
+    };
+
+    if index > 0 {
+        let launched = games.remove(index);
+        games.insert(0, launched);
+    }
+    Ok(prepared)
+}
+
 #[tauri::command]
 fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
     let mut launch_lock = LaunchLockGuard::acquire().map_err(|error| {
@@ -4473,25 +3219,7 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
     })?;
 
     let mut games = load_games(&app)?;
-    let index = games
-        .iter()
-        .position(|g| g.id == id)
-        .ok_or_else(|| format!("jeu introuvable: {id}"))?;
-
-    let game = &mut games[index];
-    game.last_played = Some(now_millis());
-    let exe = PathBuf::from(&game.exe_path);
-    let title = game.title.clone();
-    let args = parse_launch_options(&game.launch_options);
-
-    // Comme sur PS4, le dernier jeu lancé remonte en première position de la
-    // bibliothèque. Le Store permanent n'y figure pas : il occupe l'index 0 du
-    // ruban, donc le jeu lancé apparaît juste à sa droite (index 1). L'ordre
-    // relatif des autres jeux est conservé.
-    if index > 0 {
-        let launched = games.remove(index);
-        games.insert(0, launched);
-    }
+    let PreparedLaunch { exe, title, args } = prepare_launch(&mut games, &id, now_millis())?;
     save_games(&app, &games)?;
 
     // Instant exact du démarrage. Le splash reste au premier plan tant que le
@@ -4513,6 +3241,7 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
         let plan = LaunchPlan::build(&exe, &[]);
         let session_app = app.clone();
         let session_id = id;
+        let session = register_active_session(&session_id, started);
         std::thread::spawn(move || {
             let _ = session_app.emit(
                 "game-window-ready",
@@ -4532,8 +3261,16 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
                 &exit_code,
                 &exit_at,
                 started,
+                &session.stop_requested,
             );
-            finish_game_session(&session_app, &session_id, elapsed, code);
+            finish_game_session(
+                &session_app,
+                &session_id,
+                elapsed,
+                code,
+                &session.finalized,
+                false,
+            );
         });
         // Le thread de session devient propriétaire du verrou et le libérera
         // dans finish_game_session.
@@ -4543,31 +3280,13 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
 
     if let Err(error) = run_game_session(app.clone(), exe, title, args, id, started) {
         // Échec du lancement : le launcher ne doit pas rester au premier plan.
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_always_on_top(false);
-            let _ = window.unminimize();
-            let _ = window.set_fullscreen(true);
-            let _ = window.set_focus();
-        }
+        reveal_launcher_window(&app);
         return Err(error);
     }
 
     // La session (et son thread de surveillance) libérera le verrou à la
     // fermeture réelle du jeu.
     launch_lock.release_on_drop = false;
-    Ok(games)
-}
-
-/// Crédite la durée d'une session au jeu, l'écrit immédiatement et renvoie la
-/// liste complète : le front n'a aucune écriture disque à faire lui-même.
-#[tauri::command]
-fn add_playtime(app: tauri::AppHandle, game_id: String, seconds: u64) -> Result<Vec<Game>, String> {
-    let mut games = load_games(&app)?;
-    if let Some(game) = games.iter_mut().find(|game| game.id == game_id) {
-        game.playtime_seconds = game.playtime_seconds.saturating_add(seconds);
-    }
-    save_games(&app, &games)?;
     Ok(games)
 }
 
@@ -4897,11 +3616,6 @@ fn update_profile(
     Ok(profile)
 }
 
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 /// Garde-fou : taille maximale de l'image source de l'avatar.
 const MAX_AVATAR_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -4955,759 +3669,6 @@ fn update_avatar(app: tauri::AppHandle, file_path: String) -> Result<UserProfile
     profile.avatar_data_url = Some(target.to_string_lossy().to_string());
     save_profile(&app, &profile)?;
     Ok(profile)
-}
-
-/// Extrait l'icône haute résolution du `.exe` et la conserve en PNG dans
-/// `app_data_dir()/icons/<game_id>.png` pour le repli hors-ligne.
-#[tauri::command]
-fn extract_exe_icon(
-    app: tauri::AppHandle,
-    exe_path: String,
-    game_id: String,
-) -> Result<String, String> {
-    let directory = icons_dir(&app)?;
-    let target = directory.join(icon_file(&game_id)?);
-    write_exe_icon(Path::new(&exe_path), &target)?;
-    Ok(target.to_string_lossy().to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn write_exe_icon(_exe: &Path, _target: &Path) -> Result<(), String> {
-    Err("extraction de l'icône .exe disponible uniquement sous Windows".to_string())
-}
-
-#[cfg(target_os = "windows")]
-#[link(name = "user32")]
-#[allow(non_snake_case)]
-unsafe extern "system" {
-    fn PrivateExtractIconsW(
-        sz_file_name: *const u16,
-        n_icon_index: i32,
-        cx_icon: i32,
-        cy_icon: i32,
-        phicon: *mut *mut std::ffi::c_void,
-        piconid: *mut u32,
-        n_icons: u32,
-        flags: u32,
-    ) -> u32;
-}
-
-#[cfg(target_os = "windows")]
-fn write_exe_icon(exe: &Path, target: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::shared::windef::{HGDIOBJ, HICON};
-    use winapi::um::wingdi::{
-        BI_RGB, BITMAP, BITMAPINFO, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-        GetDIBits, GetObjectW, SelectObject,
-    };
-    use winapi::um::winuser::{DestroyIcon, GetIconInfo, ICONINFO};
-
-    let wide: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut icons: [HICON; 1] = [std::ptr::null_mut()];
-    let mut icon_id: u32 = 0;
-    let extracted = unsafe {
-        PrivateExtractIconsW(
-            wide.as_ptr(),
-            0,
-            256,
-            256,
-            icons.as_mut_ptr() as *mut *mut std::ffi::c_void,
-            &mut icon_id,
-            1,
-            0,
-        )
-    };
-    if extracted == 0 || icons[0].is_null() {
-        return Err("aucune icône exploitable dans cet exécutable".to_string());
-    }
-    let icon = icons[0];
-
-    let result = (|| -> Result<(), String> {
-        let mut info: ICONINFO = unsafe { std::mem::zeroed() };
-        if unsafe { GetIconInfo(icon, &mut info) } == 0 {
-            return Err("lecture de l'icône Windows impossible".to_string());
-        }
-        let color = info.hbmColor;
-        let mask = info.hbmMask;
-
-        let outcome = (|| -> Result<(), String> {
-            if color.is_null() {
-                return Err("icône monochrome non prise en charge".to_string());
-            }
-
-            let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
-            let read = unsafe {
-                GetObjectW(
-                    color as HGDIOBJ,
-                    std::mem::size_of::<BITMAP>() as i32,
-                    &mut bitmap as *mut BITMAP as *mut _,
-                )
-            };
-            if read == 0 {
-                return Err("dimensions de l'icône illisibles".to_string());
-            }
-
-            let width = bitmap.bmWidth;
-            let height = bitmap.bmHeight;
-            if width <= 0 || height <= 0 || width > 1024 || height > 1024 {
-                return Err(format!("taille d'icône inattendue: {width}×{height}"));
-            }
-
-            let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
-            if dc.is_null() {
-                return Err("contexte graphique Windows indisponible".to_string());
-            }
-            let previous = unsafe { SelectObject(dc, color as HGDIOBJ) };
-
-            let mut header: BITMAPINFO = unsafe { std::mem::zeroed() };
-            header.bmiHeader.biSize = std::mem::size_of_val(&header.bmiHeader) as u32;
-            header.bmiHeader.biWidth = width;
-            header.bmiHeader.biHeight = -height;
-            header.bmiHeader.biPlanes = 1;
-            header.bmiHeader.biBitCount = 32;
-            header.bmiHeader.biCompression = BI_RGB;
-
-            let mut pixels = vec![0u8; width as usize * height as usize * 4];
-            let lines = unsafe {
-                GetDIBits(
-                    dc,
-                    color,
-                    0,
-                    height as u32,
-                    pixels.as_mut_ptr() as *mut _,
-                    &mut header,
-                    DIB_RGB_COLORS,
-                )
-            };
-            unsafe {
-                SelectObject(dc, previous);
-                DeleteDC(dc);
-            }
-            if lines == 0 {
-                return Err("pixels de l'icône illisibles".to_string());
-            }
-
-            // GetDIBits renvoie du BGRA ; les anciennes icônes n'ont pas d'alpha.
-            let mut has_alpha = false;
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                if pixel[3] != 0 {
-                    has_alpha = true;
-                }
-            }
-            if !has_alpha {
-                for pixel in pixels.chunks_exact_mut(4) {
-                    pixel[3] = 255;
-                }
-            }
-
-            let file = fs::File::create(target)
-                .map_err(|e| format!("création de {} impossible: {e}", target.display()))?;
-            let writer = std::io::BufWriter::new(file);
-            let mut encoder = png::Encoder::new(writer, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut png_writer = encoder
-                .write_header()
-                .map_err(|e| format!("en-tête PNG impossible: {e}"))?;
-            png_writer
-                .write_image_data(&pixels)
-                .map_err(|e| format!("écriture PNG impossible: {e}"))?;
-            png_writer
-                .finish()
-                .map_err(|e| format!("finalisation PNG impossible: {e}"))?;
-            Ok(())
-        })();
-
-        unsafe {
-            if !color.is_null() {
-                DeleteObject(color as HGDIOBJ);
-            }
-            if !mask.is_null() {
-                DeleteObject(mask as HGDIOBJ);
-            }
-        }
-        outcome
-    })();
-
-    unsafe { DestroyIcon(icon) };
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn title_falls_back_to_folder_for_generic_names() {
-        let dir = Path::new("/games/My_Game");
-        assert_eq!(
-            derive_title(Path::new("/games/My_Game/launcher.exe"), dir),
-            "My Game"
-        );
-        assert_eq!(
-            derive_title(Path::new("/games/My_Game/GTA V.exe"), dir),
-            "GTA V"
-        );
-    }
-
-    #[test]
-    fn old_games_json_defaults_playtime_to_zero() {
-        let raw = r#"{"id":"1","title":"T","exe_path":"C:/Game/game.exe"}"#;
-        let game: Game = serde_json::from_str(raw).unwrap();
-        assert_eq!(game.playtime_seconds, 0);
-    }
-
-    #[test]
-    fn old_games_json_defaults_launch_options_to_empty() {
-        let raw = r#"{"id":"1","title":"T","exe_path":"C:/Game/game.exe"}"#;
-        let game: Game = serde_json::from_str(raw).unwrap();
-        assert_eq!(game.launch_options, "");
-    }
-
-    #[test]
-    fn splits_launch_options_on_spaces_and_quotes() {
-        assert!(parse_launch_options("  ").is_empty());
-        assert_eq!(
-            parse_launch_options("-dx11 -novid -windowed"),
-            vec!["-dx11", "-novid", "-windowed"]
-        );
-        assert_eq!(
-            parse_launch_options("-screen-width 1920  -screen-height=1080"),
-            vec!["-screen-width", "1920", "-screen-height=1080"]
-        );
-        assert_eq!(
-            parse_launch_options(r#"-mod-dir "C:\Mods perso" -novid"#),
-            vec!["-mod-dir", r"C:\Mods perso", "-novid"]
-        );
-    }
-
-    #[test]
-    fn launch_lock_rejects_concurrent_acquisition() {
-        let first = LaunchLockGuard::acquire().expect("premier lancement accepté");
-        assert!(LaunchLockGuard::acquire().is_err());
-        drop(first);
-        let second = LaunchLockGuard::acquire().expect("verrou libéré après la session");
-        drop(second);
-    }
-
-    #[test]
-    fn normalizes_titles_for_steam_matching() {
-        assert_eq!(
-            normalize_title("Grand Theft Auto V"),
-            normalize_title("Grand Theft Auto V™")
-        );
-    }
-
-    #[test]
-    fn finds_steam_appid_down_to_depth_three() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-test-{}", Uuid::new_v4()));
-        let deep = root.join("a").join("b").join("c");
-        fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("steam_appid.txt"), "730\r\n").unwrap();
-        assert_eq!(find_steam_appid(&root).as_deref(), Some("730"));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn finds_appid_in_emulator_config_files() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-ini-{}", Uuid::new_v4()));
-        fs::create_dir_all(root.join("Engine")).unwrap();
-        fs::write(
-            root.join("steam_emu.ini"),
-            "[Settings]\r\nAppId=292030\r\nLanguage=french\r\n",
-        )
-        .unwrap();
-        // Un `steam_appid.txt` reste prioritaire sur toute configuration.
-        assert_eq!(find_steam_appid(&root).as_deref(), Some("292030"));
-        fs::write(root.join("steam_appid.txt"), "489830").unwrap();
-        assert_eq!(find_steam_appid(&root).as_deref(), Some("489830"));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn finds_appid_from_steam_appmanifest() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-acf-{}", Uuid::new_v4()));
-        let steamapps = root.join("steamapps");
-        let game = steamapps.join("common").join("Portal 2");
-        fs::create_dir_all(game.join("bin")).unwrap();
-        fs::write(
-            steamapps.join("appmanifest_620.acf"),
-            "\"AppState\"\n{\n\t\"appid\"\t\t\"620\"\n\t\"installdir\"\t\t\"Portal 2\"\n}\n",
-        )
-        .unwrap();
-        // Même depuis un sous-dossier, le dossier de jeu reste le premier
-        // segment sous `common`.
-        assert_eq!(find_steam_appid(&game.join("bin")).as_deref(), Some("620"));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn profile_json_missing_fields_falls_back_to_defaults() {
-        let profile: UserProfile = serde_json::from_str(r#"{"username":"Alex"}"#).unwrap();
-        assert_eq!(profile.username, "Alex");
-        assert_eq!(profile.bio, "En ligne");
-        assert_eq!(profile.avatar_data_url, None);
-        assert_eq!(profile.steamgriddb_api_key, "");
-        assert_eq!(profile.steam_id, "");
-        assert_eq!(profile.steam_api_key, "");
-
-        let empty = UserProfile::default();
-        assert_eq!(empty.username, "Thibault");
-        assert_eq!(empty.bio, "En ligne");
-        assert_eq!(empty.steamgriddb_api_key, "");
-        assert_eq!(empty.steam_id, "");
-        assert_eq!(empty.steam_api_key, "");
-    }
-
-    #[test]
-    fn cleans_versions_tags_and_extensions_before_searching() {
-        assert_eq!(clean_search_title("Cyberpunk_2077.exe"), "Cyberpunk 2077");
-        assert_eq!(
-            clean_search_title("Rocket League v1.2.3 [x64]"),
-            "Rocket League"
-        );
-        assert_eq!(
-            clean_search_title("The Witcher 3 (2023) Build 12345"),
-            "The Witcher 3"
-        );
-        assert_eq!(clean_search_title("Hades.v1.0.0"), "Hades");
-    }
-
-    #[test]
-    fn normalizes_raw_installed_titles() {
-        assert_eq!(clean_search_title("Cyberpunk2077"), "Cyberpunk 2077");
-        assert_eq!(clean_search_title("witcher3"), "witcher 3");
-        assert_eq!(clean_search_title("hollow knight"), "hollow knight");
-        assert_eq!(clean_search_title("Hades-Win64-Shipping"), "Hades");
-        assert_eq!(clean_search_title("Hades-Win64-Shipping.exe"), "Hades");
-    }
-
-    #[test]
-    fn reads_appid_from_emulator_config_files() {
-        assert_eq!(
-            appid_from_config("[Settings]\r\nAppId=292030\r\nUserName=Player\r\n"),
-            Some("292030".to_string())
-        );
-        assert_eq!(appid_from_config("appid = 489830\n"), Some("489830".to_string()));
-        assert_eq!(appid_from_config("AppId=0\n"), None);
-        assert_eq!(appid_from_config("[Settings]\nUnlockAll=1\n"), None);
-    }
-
-    #[test]
-    fn strips_marketing_editions() {
-        assert_eq!(
-            clean_search_title("Elden Ring Deluxe Edition"),
-            "Elden Ring"
-        );
-        assert_eq!(
-            clean_search_title("Cyberpunk 2077 Game of the Year Edition"),
-            "Cyberpunk 2077"
-        );
-        assert_eq!(clean_search_title("Skyrim GOTY"), "Skyrim");
-    }
-
-    #[test]
-    fn keeps_real_titles_intact() {
-        assert_eq!(clean_search_title("Half-Life 2"), "Half-Life 2");
-        assert_eq!(clean_search_title("Battlefield 1942"), "Battlefield 1942");
-        assert_eq!(
-            clean_search_title("Assassin's Creed IV Black Flag"),
-            "Assassin's Creed IV Black Flag"
-        );
-        assert_eq!(clean_search_title("F1 23"), "F1 23");
-        assert_eq!(clean_search_title("GOTY"), "GOTY");
-    }
-
-    #[test]
-    fn builds_safe_cover_file_names() {
-        assert_eq!(
-            covers_file("abc-123", ArtworkKind::Cover),
-            "abc-123_cover.jpg"
-        );
-        assert_eq!(
-            covers_file("abc-123", ArtworkKind::Hero),
-            "abc-123_hero.jpg"
-        );
-        assert_eq!(
-            covers_file("abc-123", ArtworkKind::Splash),
-            "abc-123_splash.jpg"
-        );
-        assert_eq!(covers_file("a/../b", ArtworkKind::Hero), "a____b_hero.jpg");
-    }
-
-    #[test]
-    fn splash_accepts_only_fullscreen_ratios() {
-        assert!(is_splash_ratio(1920, 1080));
-        assert!(is_splash_ratio(3840, 2160));
-        assert!(is_splash_ratio(2160, 1440));
-        assert!(!is_splash_ratio(3840, 1240));
-        assert!(!is_splash_ratio(1920, 620));
-        assert!(!is_splash_ratio(0, 0));
-    }
-
-    #[test]
-    fn reads_dimensions_from_png_and_jpeg_headers() {
-        let mut png = vec![0u8; 24];
-        png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        png[12..16].copy_from_slice(b"IHDR");
-        png[16..20].copy_from_slice(&1920u32.to_be_bytes());
-        png[20..24].copy_from_slice(&1080u32.to_be_bytes());
-        assert_eq!(image_dimensions(&png), Some((1920, 1080)));
-
-        let mut jpeg = vec![0xFF, 0xD8];
-        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
-        jpeg.extend_from_slice(&[0u8; 14]);
-        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
-        jpeg.extend_from_slice(&1440u16.to_be_bytes());
-        jpeg.extend_from_slice(&2160u16.to_be_bytes());
-        jpeg.extend_from_slice(&[0u8; 10]);
-        assert_eq!(image_dimensions(&jpeg), Some((2160, 1440)));
-    }
-
-    #[test]
-    fn detects_image_mime_from_magic_bytes() {
-        assert_eq!(image_mime(&[0xFF, 0xD8, 0xFF, 0x00]), "image/jpeg");
-        assert_eq!(image_mime(b"\x89PNG\r\n"), "image/png");
-        assert_eq!(image_mime(b"RIFF0000WEBPVP8 "), "image/webp");
-        assert_eq!(image_mime(b"<html>"), "application/octet-stream");
-    }
-
-    #[test]
-    fn finds_game_root_above_binary_folders() {
-        assert_eq!(
-            game_root_dir(Path::new("C:/Jeux/Doom/Binaries/Win64/Doom.exe")),
-            PathBuf::from("C:/Jeux/Doom")
-        );
-        assert_eq!(
-            game_root_dir(Path::new("C:/Jeux/Doom/Doom.exe")),
-            PathBuf::from("C:/Jeux/Doom")
-        );
-        assert_eq!(
-            game_root_dir(Path::new("C:/Jeux/Doom/Bin64/Doom.exe")),
-            PathBuf::from("C:/Jeux/Doom")
-        );
-    }
-
-    #[test]
-    fn matches_processes_from_the_game_folder_only() {
-        let root = Path::new("C:/Jeux/Doom");
-        assert!(path_is_inside(
-            Path::new("c:\\jeux\\doom\\binaries\\win64\\doom.exe"),
-            root
-        ));
-        assert!(path_is_inside(
-            Path::new("C:\\Jeux\\Doom\\Binaries\\Win64\\Doom.exe"),
-            root
-        ));
-        assert!(!path_is_inside(
-            Path::new("C:\\Jeux\\Doom Eternal\\Doom.exe"),
-            root
-        ));
-        assert!(!path_is_inside(Path::new("C:\\Autre\\Doom.exe"), root));
-        // Chemins canoniques `\\?\` et racine avec séparateur final.
-        assert!(path_is_inside(
-            Path::new("\\\\?\\C:\\Jeux\\Doom\\bin\\game.exe"),
-            root
-        ));
-        assert!(path_is_inside(
-            Path::new("C:\\Jeux\\Doom\\game.exe"),
-            Path::new("C:\\Jeux\\Doom\\")
-        ));
-    }
-
-    #[test]
-    fn prefers_hd_steam_assets() {
-        let cover = steam_candidates("730", ArtworkKind::Cover);
-        assert!(cover[0].ends_with("/730/library_600x900_2x.jpg"));
-        let hero = steam_candidates("730", ArtworkKind::Hero);
-        assert!(hero[0].ends_with("/730/library_hero_2x.jpg"));
-        assert!(hero.last().unwrap().ends_with("/730/header.jpg"));
-    }
-
-    #[test]
-    fn theme_normalization_keeps_years_and_folds_accents() {
-        assert_eq!(normalize_theme_text("Ragnarök™"), "ragnarok");
-        assert_eq!(normalize_theme_text("DOOM (2016)"), "doom 2016");
-        assert_eq!(
-            normalize_theme_text("Assassin's Creed IV: Black Flag"),
-            "assassins creed iv black flag"
-        );
-    }
-
-    #[test]
-    fn theme_accepts_exact_official_track() {
-        let score = validate_theme_candidate(
-            "The Witcher 3: Wild Hunt",
-            "The Witcher 3: Wild Hunt — Official Soundtrack",
-            "CD PROJEKT RED",
-            Some(245.0),
-        );
-        assert!(score.is_some_and(|score| score >= THEME_MIN_CONFIDENCE));
-    }
-
-    #[test]
-    fn theme_strips_marketing_editions() {
-        assert!(
-            validate_theme_candidate(
-                "Elden Ring Deluxe Edition",
-                "Elden Ring OST",
-                "Bandai Namco",
-                Some(180.0),
-            )
-            .is_some()
-        );
-    }
-
-    #[test]
-    fn theme_rejects_partial_or_extended_title_collisions() {
-        assert!(
-            validate_theme_candidate("DOOM", "DOOM Eternal OST", "Bethesda", Some(200.0)).is_none()
-        );
-        assert!(
-            validate_theme_candidate("DOOM Eternal", "DOOM OST", "Bethesda", Some(200.0)).is_none()
-        );
-        assert!(
-            validate_theme_candidate("DOOM", "DOOM (2016) OST", "Bethesda", Some(200.0)).is_none()
-        );
-    }
-
-    #[test]
-    fn theme_rejects_covers_remixes_and_trailers() {
-        for title in [
-            "DOOM OST (Piano Cover)",
-            "DOOM OST Nightcore Remix",
-            "DOOM OST - Gameplay Trailer",
-        ] {
-            assert!(
-                validate_theme_candidate("DOOM", title, "Some Channel", Some(180.0)).is_none(),
-                "{title}"
-            );
-        }
-    }
-
-    #[test]
-    fn theme_rejects_without_official_marker_or_with_bad_duration() {
-        assert!(validate_theme_candidate("DOOM", "DOOM Theme", "Official", Some(180.0)).is_none());
-        assert!(validate_theme_candidate("DOOM", "DOOM OST", "Official", Some(12.0)).is_none());
-        assert!(validate_theme_candidate("DOOM", "DOOM OST", "Official", Some(601.0)).is_none());
-        assert!(validate_theme_candidate("DOOM", "DOOM OST", "Official", None).is_none());
-    }
-
-    #[test]
-    fn theme_rejects_ambiguous_duplicates() {
-        let candidates = vec![
-            ThemeCandidate {
-                video_id: "a".into(),
-                title: "DOOM OST".into(),
-                channel: "Topic".into(),
-                duration: Some(200.0),
-                source_url: "a".into(),
-                score: 0,
-            },
-            ThemeCandidate {
-                video_id: "b".into(),
-                title: "DOOM OST".into(),
-                channel: "Topic".into(),
-                duration: Some(200.0),
-                source_url: "b".into(),
-                score: 0,
-            },
-        ];
-        assert!(pick_best_theme("DOOM", &candidates).is_err());
-    }
-
-    #[test]
-    fn theme_picks_unique_high_confidence_result() {
-        let candidates = vec![
-            ThemeCandidate {
-                video_id: "a".into(),
-                title: "DOOM OST".into(),
-                channel: "Bethesda Softworks".into(),
-                duration: Some(200.0),
-                source_url: "a".into(),
-                score: 0,
-            },
-            ThemeCandidate {
-                video_id: "b".into(),
-                title: "DOOM OST (Piano Cover)".into(),
-                channel: "Piano Covers".into(),
-                duration: Some(200.0),
-                source_url: "b".into(),
-                score: 0,
-            },
-        ];
-        let picked = pick_best_theme("DOOM", &candidates).expect("unique result");
-        assert_eq!(picked.video_id, "a");
-    }
-
-    #[test]
-    fn skips_installers_and_crash_helpers_when_scanning() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-scan-{}", Uuid::new_v4()));
-        fs::create_dir_all(root.join("bin").join("deep").join("deeper")).unwrap();
-        for name in [
-            "Game.exe",
-            "unins000.exe",
-            "UnityCrashHandler64.exe",
-            "REDprelauncher.exe",
-        ] {
-            fs::write(root.join(name), b"x").unwrap();
-        }
-        fs::write(root.join("bin").join("Helper.exe"), b"x").unwrap();
-        fs::write(
-            root.join("bin")
-                .join("deep")
-                .join("deeper")
-                .join("Hidden.exe"),
-            b"x",
-        )
-        .unwrap();
-
-        let names: Vec<String> = scan_game_executables(&root)
-            .iter()
-            .filter_map(|path| path.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .collect();
-        assert!(names.iter().any(|name| name == "Game.exe"));
-        assert!(names.iter().any(|name| name == "Helper.exe"));
-        assert!(!names.iter().any(|name| name.starts_with("unins")));
-        assert!(!names.iter().any(|name| name.contains("CrashHandler")));
-        assert!(!names.iter().any(|name| name.starts_with("REDprelauncher")));
-        // Quatrième niveau : hors du périmètre de recherche.
-        assert!(!names.iter().any(|name| name == "Hidden.exe"));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Vérifie la fenêtre de grâce et la durée créditée d'une session courte.
-    /// Volontairement ignoré : il dure le temps réel d'une session (≈15 s).
-    /// `cargo test short_direct_session -- --ignored`
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "dure une quinzaine de secondes en temps réel"]
-    fn short_direct_session_stops_after_the_grace_window() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-short-{}", Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let plan = LaunchPlan {
-            program: root.join("Game"),
-            args: Vec::new(),
-            workdir: root.clone(),
-            root,
-            names: HashSet::new(),
-            indirect: false,
-        };
-        let started = Instant::now();
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exec sleep 2")
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let child_exited = Arc::new(AtomicBool::new(false));
-        let fast_failure = Arc::new(AtomicBool::new(false));
-        let exit_code = Arc::new(Mutex::new(None));
-        let exit_at = Arc::new(Mutex::new(None));
-        {
-            let child_exited = child_exited.clone();
-            let exit_code = exit_code.clone();
-            let exit_at = exit_at.clone();
-            std::thread::spawn(move || {
-                let status = child.wait();
-                *exit_code.lock().unwrap() = status.ok().and_then(|status| status.code());
-                *exit_at.lock().unwrap() = Some(Instant::now());
-                child_exited.store(true, Ordering::Relaxed);
-            });
-        }
-
-        let (elapsed, code) = monitor_game_session(
-            &plan,
-            pid,
-            &child_exited,
-            &fast_failure,
-            &exit_code,
-            &exit_at,
-            started,
-        );
-        assert_eq!(code, Some(0));
-        assert!(
-            elapsed.as_secs() >= 1 && elapsed.as_secs() <= 3,
-            "durée inattendue: {elapsed:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "attente trop longue: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn finds_a_running_game_process_by_executable_name() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-session-{}", Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        // Le nom est celui du vrai processus : `sleep`, lancé hors du dossier
-        // du jeu, ne peut être reconnu que par son nom.
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exec sleep 30")
-            .current_dir(&root)
-            .spawn()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(800));
-
-        let mut names = HashSet::new();
-        names.insert("sleep".to_string());
-        let plan = LaunchPlan {
-            program: PathBuf::from("/bin/sh"),
-            args: Vec::new(),
-            workdir: root.clone(),
-            root,
-            names,
-            indirect: false,
-        };
-
-        // PID 0 : session adoptée, aucune reconnaissance par PID possible.
-        let mut system = System::new();
-        assert!(find_game_process(&mut system, &plan, 0));
-
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
-    fn treats_every_installer_helper_as_utility() {
-        assert!(is_utility_executable("unins000.exe"));
-        assert!(is_utility_executable("VC_redist.x64.exe"));
-        assert!(is_utility_executable("dxsetup.exe"));
-        assert!(is_utility_executable("REDprelauncher.exe"));
-        assert!(!is_utility_executable("GTA5.exe"));
-    }
-
-    #[test]
-    fn resolves_url_shortcuts_to_local_targets() {
-        let root = std::env::temp_dir().join(format!("ps4-launcher-url-{}", Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let target = root.join("Game.exe");
-        fs::write(&target, b"x").unwrap();
-        let shortcut = root.join("Game.url");
-        fs::write(
-            &shortcut,
-            format!("[InternetShortcut]\nURL={}\n", target.display()),
-        )
-        .unwrap();
-        assert_eq!(resolve_shortcut(&shortcut), Some(target));
-        // URL distante (Steam) : aucune cible locale à suivre.
-        fs::write(
-            &shortcut,
-            "[InternetShortcut]\nURL=steam://rungameid/730\n",
-        )
-        .unwrap();
-        assert_eq!(resolve_shortcut(&shortcut), None);
-        fs::remove_dir_all(&root).unwrap();
-    }
 }
 
 /* ────────────── Batterie de la manette ────────────── */
@@ -5853,6 +3814,12 @@ fn controller_battery() -> Option<u8> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Une seule instance : un second lancement réveille la fenêtre
+        // existante au lieu d'ouvrir un launcher concurrent sur les mêmes
+        // fichiers de données.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            reveal_launcher_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -5908,7 +3875,7 @@ pub fn run() {
             // Purge des anciens thèmes / icônes sans bloquer le démarrage.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                if let Err(error) = cleanup_orphan_cache(handle) {
+                if let Err(error) = themes::cleanup_orphan_cache(handle) {
                     eprintln!("[cache] nettoyage des orphelins impossible: {error}");
                 }
             });
@@ -5917,26 +3884,23 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             get_games,
             quit_app,
-            fetch_game_theme_auto,
-            set_game_theme_audio,
-            read_theme_audio,
-            clear_game_theme,
-            revalidate_game_themes,
-            cancel_theme_fetch,
-            resume_theme_fetch,
+            themes::fetch_game_theme_auto,
+            themes::set_game_theme_audio,
+            themes::read_theme_audio,
+            themes::clear_game_theme,
+            themes::revalidate_game_themes,
+            themes::cancel_theme_fetch,
+            themes::resume_theme_fetch,
             add_game,
             scan_games_directory,
-            detect_installed_pc_games,
+            detect::detect_installed_pc_games,
             remove_game,
             update_launch_options,
             set_game_pinned,
-            extract_exe_icon,
             launch_game,
-            add_playtime,
-            cleanup_orphan_cache,
+            themes::cleanup_orphan_cache,
             fetch_game_artwork,
             ensure_game_splash,
             get_profile,

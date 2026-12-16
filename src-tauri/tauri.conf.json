@@ -21,7 +21,21 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self' data:",
+        "img-src": "'self' data: blob: asset: http://asset.localhost ps4covers: http://ps4covers.localhost https://*.steamstatic.com https://*.steamgriddb.com https://*.steamusercontent.com https://steamcommunity.com https://store.steampowered.com",
+        "media-src": "'self' data: blob: asset: http://asset.localhost",
+        "connect-src": "'self' ipc: http://ipc.localhost asset: http://asset.localhost http://ps4covers.localhost",
+        "worker-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'",
+        "frame-src": "'none'",
+        "frame-ancestors": "'none'"
+      },
       "assetProtocol": {
         "enable": true,
         "scope": [
@@ -30,6 +44,19 @@
           "$APPDATA/avatar.jpg",
           "$APPDATA/avatar.webp"
         ]
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline' 'unsafe-eval'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self' data:",
+        "img-src": "'self' data: blob: asset: http://asset.localhost ps4covers: http://ps4covers.localhost https:",
+        "media-src": "'self' data: blob: asset: http://asset.localhost https:",
+        "connect-src": "'self' ipc: http://ipc.localhost asset: http://asset.localhost http://ps4covers.localhost ws://localhost:1421 http://localhost:1420",
+        "worker-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
       }
     }
   },
