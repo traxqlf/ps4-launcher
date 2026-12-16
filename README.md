@@ -16,6 +16,16 @@ Si Windows SmartScreen affiche un avertissement lors de l'ouverture de l'applica
 
 ---
 
+## ⚖️ Licence et actifs tiers
+
+Le code de PulsePS4 est publié sous **licence MIT** (voir `LICENSE`).
+
+Ce projet n'est **pas affilié à Sony Interactive Entertainment**. « PlayStation », « PS4 » et « PlayStation Store » sont des marques déposées de Sony.
+
+Les fichiers de `public/` ne sont pas couverts par la MIT : la police **SST**, les **sons** du système PS4, les **icônes de boutons** et les **visuels** PS4 restent la propriété de Sony. Ils sont présents ici pour un usage personnel de reproduction d'interface.
+
+Avant une distribution publique du dépôt ou d'un exécutable, remplacez ces fichiers par des équivalents libres (police sous SIL OFL, sons et icônes créés par vous) ou retirez-les. La licence MIT ne couvre que le code.
+
 ## ✨ Fonctionnalités
 * 🌟 Interface dynamique **Orbis OS** authentique avec fond animé *Flow*, typographie officielle **SST** et sons système PS4.
 * 🎮 Navigation **100 % manette** (DualShock 4, DualSense, Xbox) avec vibrations haptiques, niveau de batterie et clavier virtuel intégré.
@@ -54,6 +64,22 @@ Pour compiler et exécuter ce projet depuis le code source :
 
 
 
+## 🎵 Musiques de thème (yt-dlp)
+
+Les musiques de thème sont téléchargées par **yt-dlp**, figé dans le launcher. Quand YouTube change ses pages, cette version peut cesser de fonctionner. Le launcher affiche alors une notification : **« Musiques de thème indisponibles — mettez PulsePS4 à jour »**.
+
+Tout se règle dans `src-tauri/src/lib.rs`, au-dessus de `fn yt_dlp_name` :
+
+1. Choisir un tag sur [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases).
+2. Télécharger le fichier `SHA2-256SUMS` de ce tag : il contient les empreintes.
+3. Remplacer `YT_DLP_VERSION`, les trois `YT_DLP_DOWNLOAD_URL` et les trois `YT_DLP_SHA256` (Windows, macOS, Linux).
+4. Lancer `cargo test` dans `src-tauri` : le test `pinned_yt_dlp_constants_are_consistent` vérifie la cohérence du tag, des URL et des empreintes.
+
+<br>
+<br>
+
+
+
 # 🎮 PulsePS4 (English🇬🇧)
 
 A modern, smooth, and ultra-lightweight PC game launcher built with **Tauri v2**, **Rust**, and **React**, faithfully recreating the PlayStation 4 **Orbis OS** dynamic menu.
@@ -71,6 +97,16 @@ If Windows SmartScreen blocks the app from opening:
 *(You only need to do this the very first time you run the app).*
 
 ---
+
+## ⚖️ License and third-party assets
+
+The PulsePS4 code is released under the **MIT license** (see `LICENSE`).
+
+This project is **not affiliated with Sony Interactive Entertainment**. "PlayStation", "PS4" and "PlayStation Store" are trademarks of Sony.
+
+The files in `public/` are not covered by the MIT license: the **SST** font, the PS4 **sounds**, the **button icons** and the PS4 **artwork** stay Sony property. They are present here to reproduce the interface for personal use.
+
+Before publishing the repository or an executable, replace these files with free equivalents (an SIL OFL font, sounds and icons you made) or remove them. The MIT license covers the code only.
 
 ## ✨ Features
 * 🌟 Authentic **Orbis OS** dynamic interface featuring the animated *Flow* background, official **SST** typography, and PS4 system sound effects.
@@ -104,4 +140,15 @@ To build and run this project from the source code, you will need:
    ```bash
    npm run tauri build
    ```
+
+## 🎵 Theme music (yt-dlp)
+
+Theme music is downloaded by **yt-dlp**, pinned inside the launcher. YouTube changes can break that version. The launcher then shows a notification: **"Theme music unavailable — update PulsePS4"**.
+
+Everything lives in `src-tauri/src/lib.rs`, above `fn yt_dlp_name`:
+
+1. Pick a tag on [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases).
+2. Download the `SHA2-256SUMS` file of that tag: it holds the hashes.
+3. Replace `YT_DLP_VERSION`, the three `YT_DLP_DOWNLOAD_URL` and the three `YT_DLP_SHA256` (Windows, macOS, Linux).
+4. Run `cargo test` in `src-tauri`: `pinned_yt_dlp_constants_are_consistent` checks the tag, the URLs and the hashes.
 
