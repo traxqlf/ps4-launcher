@@ -35,10 +35,6 @@ export function setGameAudioBlocked(blocked: boolean): void {
   for (const listener of gameBlockedListeners) listener();
 }
 
-export function isGameAudioBlocked(): boolean {
-  return gameBlocked;
-}
-
 export interface AudioGate {
   /** Vrai uniquement quand la fenêtre est au premier plan. */
   canPlayAudio: boolean;

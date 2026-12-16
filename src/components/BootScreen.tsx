@@ -11,7 +11,8 @@ interface BootScreenProps {
 const BOOT_DURATION_MS = 3200;
 
 // Icônes officielles des boutons PS4, posées sur le cercle du logo de démarrage.
-const BOOT_ICON = "absolute h-10 w-10 object-contain";
+const BOOT_ICON =
+  "absolute h-[calc(40*var(--u))] w-[calc(40*var(--u))] object-contain";
 
 const BOOT_STYLES = `
 @keyframes ps4-boot-fade { from { opacity: 0; } to { opacity: 1; } }
@@ -112,10 +113,13 @@ export function BootScreen({ fading, onSkip }: BootScreenProps) {
       </div>
 
       <div className="relative flex flex-col items-center">
-        <div className="ps4-boot-emblem relative flex h-32 w-32 items-center justify-center">
-          <div className="ps4-boot-halo absolute inset-[-46px] rounded-full blur-2xl" aria-hidden="true" />
+        <div className="ps4-boot-emblem relative flex h-[calc(128*var(--u))] w-[calc(128*var(--u))] items-center justify-center">
           <div
-            className="relative h-28 w-28 rounded-full border border-white/15"
+            className="ps4-boot-halo absolute inset-[calc(-46*var(--u))] rounded-full blur-[calc(40*var(--u))]"
+            aria-hidden="true"
+          />
+          <div
+            className="relative h-[calc(112*var(--u))] w-[calc(112*var(--u))] rounded-full border border-white/15"
             aria-hidden="true"
           >
             <img
@@ -141,7 +145,7 @@ export function BootScreen({ fading, onSkip }: BootScreenProps) {
           </div>
         </div>
 
-        <p className="ps4-boot-subtitle mt-10 text-[11px] font-light tracking-[0.42em] text-white/45">
+        <p className="ps4-boot-subtitle mt-[calc(40*var(--u))] text-[max(11px,calc(11*var(--u)))] font-light tracking-[0.42em] text-white/55">
           Préparation du système…
         </p>
       </div>

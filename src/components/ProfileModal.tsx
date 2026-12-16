@@ -67,14 +67,14 @@ const TROPHY_ROWS: { key: TrophyKey; label: string; icon: string }[] = [
   { key: "bronze", label: "Bronze", icon: "/trophies/bronze.png" },
 ];
 
-const HINT_ICON = "h-6 w-6 shrink-0 object-contain";
+const HINT_ICON = "h-[calc(24*var(--u))] w-[calc(24*var(--u))] shrink-0 object-contain";
 const ITEM_COUNT = 7;
 
 // Curseur PS4 : bordure blanche épaisse, fond bleu PSN et halo.
 const SELECTED =
-  "border-[3px] border-white bg-[#00439c]/60 shadow-[0_0_22px_rgba(255,255,255,0.55)]";
+  "border-[calc(3*var(--u))] border-white bg-[#00439c]/60 shadow-[0_0_22px_rgba(255,255,255,0.55)]";
 const IDLE =
-  "border-2 border-white/30 bg-[#001b44]/50 hover:border-[3px] hover:border-white hover:bg-[#00439c]/60 hover:shadow-[0_0_22px_rgba(255,255,255,0.5)]";
+  "border-[calc(2*var(--u))] border-white/30 bg-[#001b44]/50 hover:border-[calc(3*var(--u))] hover:border-white hover:bg-[#00439c]/60 hover:shadow-[0_0_22px_rgba(255,255,255,0.5)]";
 
 function formatHours(seconds: number): string {
   if (seconds <= 0) return "0 h";
@@ -545,28 +545,28 @@ export function ProfileModal({
       aria-modal="true"
       aria-labelledby="profile-title"
     >
-      <header className="flex items-start justify-between gap-8 border-b border-white/25 px-6 py-7 md:px-16">
+      <header className="flex items-start justify-between gap-[calc(32*var(--u))] border-b border-white/25 px-[calc(24*var(--u))] py-[calc(28*var(--u))] md:px-[calc(64*var(--u))]">
         <div>
-          <p className="text-[18px] uppercase tracking-[0.4em] text-white/55">
+          <p className="text-[max(12px,calc(18*var(--u)))] uppercase tracking-[0.4em] text-white/55">
             PlayStation Network
           </p>
           <h1
             id="profile-title"
-            className="mt-2 text-[40px] font-light leading-none tracking-wide"
+            className="mt-[calc(8*var(--u))] text-[max(23px,calc(40*var(--u)))] font-light leading-none tracking-wide"
           >
             Profil
           </h1>
         </div>
 
-        <div className="flex items-center gap-8">
-          <time className="text-[24px] font-light tabular-nums">{clock}</time>
+        <div className="flex items-center gap-[calc(32*var(--u))]">
+          <time className="text-[max(15px,calc(24*var(--u)))] font-light tabular-nums">{clock}</time>
           <button
             type="button"
             onClick={(event) => {
               if (shouldIgnoreClick(event)) return;
               closeRef.current();
             }}
-            className="flex items-center gap-3 border-2 border-transparent px-4 py-2 text-[20px] text-white/80 transition hover:border-[3px] hover:border-white hover:bg-[#00439c]/60 hover:text-white hover:shadow-[0_0_22px_rgba(255,255,255,0.5)]"
+            className="flex items-center gap-[calc(12*var(--u))] border-[calc(2*var(--u))] border-transparent px-[calc(16*var(--u))] py-[calc(8*var(--u))] text-[max(13px,calc(20*var(--u)))] text-white/80 transition hover:border-[calc(3*var(--u))] hover:border-white hover:bg-[#00439c]/60 hover:text-white hover:shadow-[0_0_22px_rgba(255,255,255,0.5)]"
           >
             <img src="/buttons/PS4_Circle.png" alt="" className={HINT_ICON} />
             Fermer
@@ -582,13 +582,13 @@ export function ProfileModal({
         <div ref={viewportRef} className="absolute inset-0 overflow-hidden">
           <div
             ref={railRef}
-            className="relative px-6 py-8 will-change-transform transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] md:px-16 md:py-10"
+            className="relative px-[calc(24*var(--u))] py-[calc(32*var(--u))] will-change-transform transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] md:px-[calc(64*var(--u))] md:py-[calc(40*var(--u))]"
             style={{ transform: `translate3d(0, -${offsetY}px, 0)` }}
           >
-            <div className="grid gap-10 lg:grid-cols-[minmax(0,420px)_1fr] lg:gap-16">
+            <div className="grid gap-[calc(40*var(--u))] lg:grid-cols-[minmax(0,420px)_1fr] lg:gap-[calc(64*var(--u))]">
           <div>
-            <div className="flex items-start gap-6">
-              <div className="relative h-[130px] w-[130px] shrink-0">
+            <div className="flex items-start gap-[calc(24*var(--u))]">
+              <div className="relative h-[calc(130*var(--u))] w-[calc(130*var(--u))] shrink-0">
                 <button
                   ref={(element) => {
                     itemRefs.current[0] = element;
@@ -601,7 +601,7 @@ export function ProfileModal({
                   disabled={uploading}
                   onFocus={() => setCursor(0)}
                   aria-label="Modifier l'avatar"
-                  className={`block h-full w-full overflow-hidden rounded-[2px] border-[3px] border-white transition disabled:opacity-60 ${
+                  className={`block h-full w-full overflow-hidden rounded-[calc(2*var(--u))] border-[calc(3*var(--u))] border-white transition disabled:opacity-60 ${
                     cursor === 0
                       ? "bg-[#00439c]/60 shadow-[0_0_22px_rgba(255,255,255,0.55)]"
                       : "bg-white/10 shadow-[0_0_22px_rgba(255,255,255,0.35)] hover:bg-[#00439c]/60 hover:shadow-[0_0_28px_rgba(255,255,255,0.65)]"
@@ -618,20 +618,20 @@ export function ProfileModal({
                   )}
                 </button>
                 <span
-                  className="pointer-events-none absolute -bottom-1 -right-1 h-7 w-7 rounded-full border-[3px] border-[#001b44] bg-emerald-400 shadow-[0_0_14px_rgba(52,211,153,0.9)]"
+                  className="pointer-events-none absolute -bottom-[calc(4*var(--u))] -right-[calc(4*var(--u))] h-[calc(28*var(--u))] w-[calc(28*var(--u))] rounded-full border-[calc(3*var(--u))] border-[#001b44] bg-emerald-400 shadow-[0_0_14px_rgba(52,211,153,0.9)]"
                   title="En ligne"
                 />
               </div>
 
               <div className="min-w-0">
-                <p className="text-[18px] uppercase tracking-[0.25em] text-white/55">
+                <p className="text-[max(12px,calc(18*var(--u)))] uppercase tracking-[0.25em] text-white/55">
                   Joueur
                 </p>
-                <p className="mt-2 truncate text-[40px] font-light leading-none tracking-wide">
+                <p className="mt-[calc(8*var(--u))] truncate text-[max(23px,calc(40*var(--u)))] font-light leading-none tracking-wide">
                   {username.trim() || "Thibault"}
                 </p>
-                <p className="mt-3 flex items-center gap-2 text-[19px] text-white/70">
-                  <span className="h-4 w-4 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)]" />
+                <p className="mt-[calc(12*var(--u))] flex items-center gap-[calc(8*var(--u))] text-[max(13px,calc(19*var(--u)))] text-white/70">
+                  <span className="h-[calc(16*var(--u))] w-[calc(16*var(--u))] shrink-0 rounded-full bg-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)]" />
                   <span className="truncate">En ligne</span>
                 </p>
               </div>
@@ -648,16 +648,16 @@ export function ProfileModal({
               }}
               disabled={uploading}
               onFocus={() => setCursor(1)}
-              className={`mt-7 w-full rounded-[2px] px-8 py-4 text-[22px] font-medium outline-none transition disabled:opacity-60 ${
+              className={`mt-[calc(28*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(32*var(--u))] py-[calc(16*var(--u))] text-[max(14px,calc(22*var(--u)))] font-medium outline-none transition disabled:opacity-60 ${
                 cursor === 1 ? SELECTED : IDLE
               }`}
             >
               {uploading ? "Importation…" : "Modifier l'avatar"}
             </button>
 
-            <div className="mt-10 space-y-7">
+            <div className="mt-[calc(40*var(--u))] space-y-[calc(28*var(--u))]">
               <label className="block">
-                <span className="text-[18px] uppercase tracking-[0.22em] text-white/55">
+                <span className="text-[max(12px,calc(18*var(--u)))] uppercase tracking-[0.22em] text-white/55">
                   Pseudo
                 </span>
                 <input
@@ -677,15 +677,15 @@ export function ProfileModal({
                   readOnly={editingField !== "username"}
                   tabIndex={-1}
                   maxLength={40}
-                  className={`mt-3 w-full rounded-[2px] px-5 py-3 text-[40px] font-light tracking-wide outline-none transition ${
+                  className={`mt-[calc(12*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(20*var(--u))] py-[calc(12*var(--u))] text-[max(23px,calc(40*var(--u)))] font-light tracking-wide outline-none transition ${
                     cursor === 2 ? SELECTED : IDLE
                   }`}
                 />
               </label>
 
-              <div className="border-t border-white/20 pt-7">
+              <div className="border-t border-white/20 pt-[calc(28*var(--u))]">
                 <label className="block">
-                  <span className="text-[18px] leading-snug uppercase tracking-[0.22em] text-white/55">
+                  <span className="text-[max(12px,calc(18*var(--u)))] leading-snug uppercase tracking-[0.22em] text-white/55">
                     Clé API SteamGridDB (jaquettes 4K optionnelles)
                   </span>
                   <input
@@ -708,25 +708,25 @@ export function ProfileModal({
                     spellCheck={false}
                     autoComplete="off"
                     placeholder="Jeton personnel SteamGridDB"
-                    className={`mt-3 w-full rounded-[2px] px-5 py-3 text-[24px] tracking-wide outline-none transition placeholder:text-[20px] placeholder:text-white/30 ${
+                    className={`mt-[calc(12*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(20*var(--u))] py-[calc(12*var(--u))] text-[max(15px,calc(24*var(--u)))] tracking-wide outline-none transition placeholder:text-[max(13px,calc(20*var(--u)))] placeholder:text-white/30 ${
                       cursor === 3 ? SELECTED : IDLE
                     }`}
                   />
                 </label>
-                <p className="mt-3 text-[16px] leading-snug text-white/55">
+                <p className="mt-[calc(12*var(--u))] text-[max(12px,calc(16*var(--u)))] leading-snug text-white/65">
                   {sgdbKey.trim()
                     ? "Les prochaines actualisations téléchargent la meilleure jaquette et le fond 4K (3840 × 1240) de SteamGridDB."
                     : "Sans clé, les visuels Retina officiels du CDN Steam (600 × 900 et 3840 × 1240) sont utilisés."}
                 </p>
               </div>
 
-              <div className="border-t border-white/20 pt-7">
-                <span className="text-[18px] leading-snug uppercase tracking-[0.22em] text-white/55">
+              <div className="border-t border-white/20 pt-[calc(28*var(--u))]">
+                <span className="text-[max(12px,calc(18*var(--u)))] leading-snug uppercase tracking-[0.22em] text-white/55">
                   Synchronisation Steam (optionnel)
                 </span>
 
-                <label className="mt-4 block">
-                  <span className="text-[15px] uppercase tracking-[0.18em] text-white/45">
+                <label className="mt-[calc(16*var(--u))] block">
+                  <span className="text-[max(12px,calc(15*var(--u)))] uppercase tracking-[0.18em] text-white/60">
                     SteamID64
                   </span>
                   <input
@@ -750,14 +750,14 @@ export function ProfileModal({
                     autoComplete="off"
                     inputMode="numeric"
                     placeholder="7656119…"
-                    className={`mt-2 w-full rounded-[2px] px-5 py-3 text-[24px] tracking-wide outline-none transition placeholder:text-[20px] placeholder:text-white/30 ${
+                    className={`mt-[calc(8*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(20*var(--u))] py-[calc(12*var(--u))] text-[max(15px,calc(24*var(--u)))] tracking-wide outline-none transition placeholder:text-[max(13px,calc(20*var(--u)))] placeholder:text-white/30 ${
                       cursor === 4 ? SELECTED : IDLE
                     }`}
                   />
                 </label>
 
-                <label className="mt-5 block">
-                  <span className="text-[15px] uppercase tracking-[0.18em] text-white/45">
+                <label className="mt-[calc(20*var(--u))] block">
+                  <span className="text-[max(12px,calc(15*var(--u)))] uppercase tracking-[0.18em] text-white/60">
                     Clé Web API Steam
                   </span>
                   <input
@@ -780,13 +780,13 @@ export function ProfileModal({
                     spellCheck={false}
                     autoComplete="off"
                     placeholder="32 caractères hexadécimaux"
-                    className={`mt-2 w-full rounded-[2px] px-5 py-3 text-[24px] tracking-wide outline-none transition placeholder:text-[20px] placeholder:text-white/30 ${
+                    className={`mt-[calc(8*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(20*var(--u))] py-[calc(12*var(--u))] text-[max(15px,calc(24*var(--u)))] tracking-wide outline-none transition placeholder:text-[max(13px,calc(20*var(--u)))] placeholder:text-white/30 ${
                       cursor === 5 ? SELECTED : IDLE
                     }`}
                   />
                 </label>
 
-                <p className="mt-3 text-[16px] leading-snug text-white/55">
+                <p className="mt-[calc(12*var(--u))] text-[max(12px,calc(16*var(--u)))] leading-snug text-white/65">
                   Avec ces deux valeurs, les trophées sont croisés avec votre
                   compte Steam (titres français, icônes officielles et dates de
                   déblocage). Les fichiers de sauvegarde locaux restent lus dans
@@ -806,14 +806,14 @@ export function ProfileModal({
               }}
               disabled={saving}
               onFocus={() => setCursor(6)}
-              className={`mt-8 w-full rounded-[2px] px-8 py-4 text-[22px] font-medium outline-none transition disabled:opacity-60 ${
+              className={`mt-[calc(32*var(--u))] w-full rounded-[calc(2*var(--u))] px-[calc(32*var(--u))] py-[calc(16*var(--u))] text-[max(14px,calc(22*var(--u)))] font-medium outline-none transition disabled:opacity-60 ${
                 cursor === 6 ? SELECTED : IDLE
               }`}
             >
               {saving ? "Enregistrement…" : "Enregistrer"}
             </button>
 
-            <div className="mt-5 min-h-[28px] text-[18px]">
+            <div className="mt-[calc(20*var(--u))] min-h-[calc(28*var(--u))] text-[max(12px,calc(18*var(--u)))]">
               {notice ? (
                 <span className="text-emerald-300">{notice}</span>
               ) : error ? (
@@ -823,24 +823,24 @@ export function ProfileModal({
           </div>
 
           <div>
-            <section className="border-b border-white/25 pb-9">
-              <h2 className="text-[36px] font-light leading-none tracking-wide">
+            <section className="border-b border-white/25 pb-[calc(36*var(--u))]">
+              <h2 className="text-[max(21px,calc(36*var(--u)))] font-light leading-none tracking-wide">
                 Trophées
               </h2>
 
-              <div className="mt-8 grid grid-cols-2 gap-x-8 gap-y-6 sm:grid-cols-4">
+              <div className="mt-[calc(32*var(--u))] grid grid-cols-2 gap-x-[calc(32*var(--u))] gap-y-[calc(24*var(--u))] sm:grid-cols-4">
                 {TROPHY_ROWS.map((row) => (
-                  <div key={row.key} className="flex items-center gap-3">
+                  <div key={row.key} className="flex items-center gap-[calc(12*var(--u))]">
                     <img
                       src={row.icon}
                       alt=""
-                      className="h-9 w-9 object-contain"
+                      className="h-[calc(36*var(--u))] w-[calc(36*var(--u))] object-contain"
                     />
                     <div>
-                      <p className="text-[24px] font-medium leading-none tabular-nums">
+                      <p className="text-[max(15px,calc(24*var(--u)))] font-medium leading-none tabular-nums">
                         {summary ? summary.counts[row.key] : "…"}
                       </p>
-                      <p className="mt-1.5 text-[18px] text-white/60">
+                      <p className="mt-[calc(6*var(--u))] text-[max(12px,calc(18*var(--u)))] text-white/60">
                         {row.label}
                       </p>
                     </div>
@@ -849,14 +849,14 @@ export function ProfileModal({
               </div>
             </section>
 
-            <section className="mt-8">
-              <h2 className="text-[36px] font-light leading-none tracking-wide">
+            <section className="mt-[calc(32*var(--u))]">
+              <h2 className="text-[max(21px,calc(36*var(--u)))] font-light leading-none tracking-wide">
                 Temps de jeu total
               </h2>
-              <p className="mt-4 text-[44px] font-light leading-none tabular-nums">
+              <p className="mt-[calc(16*var(--u))] text-[max(25px,calc(44*var(--u)))] font-light leading-none tabular-nums">
                 {formatHours(totalSeconds)}
               </p>
-              <p className="mt-3 text-[19px] text-white/60">
+              <p className="mt-[calc(12*var(--u))] text-[max(13px,calc(19*var(--u)))] text-white/60">
                 {games.length} jeu{games.length > 1 ? "x" : ""} installé
                 {games.length > 1 ? "s" : ""}
               </p>
@@ -867,17 +867,17 @@ export function ProfileModal({
         </div>
       </main>
 
-      <footer className="border-t border-white/25 px-6 py-5 md:px-16">
-        <div className="flex flex-wrap items-center gap-x-10 gap-y-3 text-[18px] text-white/85">
+      <footer className="border-t border-white/25 px-[calc(24*var(--u))] py-[calc(20*var(--u))] md:px-[calc(64*var(--u))]">
+        <div className="flex flex-wrap items-center gap-x-[calc(40*var(--u))] gap-y-[calc(12*var(--u))] text-[max(12px,calc(18*var(--u)))] text-white/85">
           {editingField ? (
             <>
-              <span className="flex items-center gap-3">
-                <span className="rounded-[4px] border border-white/40 bg-white/10 px-2 py-0.5 text-[15px] tracking-wide">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
+                <span className="rounded-[calc(4*var(--u))] border border-white/40 bg-white/10 px-[calc(8*var(--u))] py-[calc(2*var(--u))] text-[max(12px,calc(15*var(--u)))] tracking-wide">
                   Enter
                 </span>
                 Valider
               </span>
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
                 <img
                   src="/buttons/PS4_Circle.png"
                   alt=""
@@ -888,7 +888,7 @@ export function ProfileModal({
             </>
           ) : cursorOnTextField ? (
             <>
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
                 <img
                   src="/buttons/PS4_Cross.png"
                   alt=""
@@ -896,7 +896,7 @@ export function ProfileModal({
                 />
                 Modifier
               </span>
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
                 <img
                   src="/buttons/PS4_Circle.png"
                   alt=""
@@ -907,7 +907,7 @@ export function ProfileModal({
             </>
           ) : (
             <>
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
                 <img
                   src="/buttons/PS4_Cross.png"
                   alt=""
@@ -915,7 +915,7 @@ export function ProfileModal({
                 />
                 Sélectionner
               </span>
-              <span className="flex items-center gap-2">
+              <span className="flex items-center gap-[calc(8*var(--u))]">
                 <img
                   src="/buttons/PS4_Dpad_Up.png"
                   alt=""
@@ -928,7 +928,7 @@ export function ProfileModal({
                 />
                 Naviguer
               </span>
-              <span className="flex items-center gap-3">
+              <span className="flex items-center gap-[calc(12*var(--u))]">
                 <img
                   src="/buttons/PS4_Circle.png"
                   alt=""

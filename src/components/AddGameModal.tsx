@@ -308,7 +308,7 @@ export function AddGameModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-6 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-[calc(24*var(--u))] backdrop-blur-sm"
       onClick={(event) => {
         if (shouldIgnoreClick(event)) return;
         if (!busy) onClose();
@@ -320,10 +320,12 @@ export function AddGameModal({
         aria-modal="true"
         aria-label="Ajouter un jeu"
         onClick={(event) => event.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#101828]/95 text-white shadow-[0_30px_80px_rgba(0,0,0,0.65)] backdrop-blur-md"
+        className="w-full max-w-[calc(672*var(--u))] overflow-hidden rounded-[calc(16*var(--u))] border border-white/10 bg-[#101828]/95 text-white shadow-[0_calc(30*var(--u))_calc(80*var(--u))_rgba(0,0,0,0.65)] backdrop-blur-md"
       >
-        <header className="flex items-center justify-between border-b border-white/10 px-6 py-4">
-          <h2 className="text-lg font-bold tracking-wide">Ajouter un jeu</h2>
+        <header className="flex items-center justify-between border-b border-white/10 px-[calc(24*var(--u))] py-[calc(16*var(--u))]">
+          <h2 className="text-[calc(18*var(--u))] font-bold tracking-wide">
+            Ajouter un jeu
+          </h2>
           <button
             type="button"
             onClick={(event) => {
@@ -332,11 +334,11 @@ export function AddGameModal({
             }}
             disabled={busy}
             aria-label="Fermer"
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-white/20 text-white/70 transition hover:border-white/60 hover:text-white disabled:opacity-40"
+            className="flex h-[calc(32*var(--u))] w-[calc(32*var(--u))] items-center justify-center rounded-full border border-white/20 text-white/70 transition hover:border-white/60 hover:text-white disabled:opacity-40"
           >
             <svg
               viewBox="0 0 24 24"
-              className="h-4 w-4"
+              className="h-[calc(16*var(--u))] w-[calc(16*var(--u))]"
               fill="none"
               stroke="currentColor"
               strokeWidth={1.8}
@@ -348,8 +350,8 @@ export function AddGameModal({
           </button>
         </header>
 
-        <div className="space-y-4 px-6 py-5">
-          <div className="flex flex-wrap gap-3">
+        <div className="space-y-[calc(16*var(--u))] px-[calc(24*var(--u))] py-[calc(20*var(--u))]">
+          <div className="flex flex-wrap gap-[calc(12*var(--u))]">
             <button
               type="button"
               data-gp-focusable=""
@@ -358,7 +360,7 @@ export function AddGameModal({
                 onBrowse();
               }}
               disabled={busy}
-              className="rounded-lg border border-white/20 px-4 py-2.5 text-sm font-medium outline-none transition hover:border-white/70 hover:bg-white/10 focus:border-white focus:bg-white/10 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
+              className="rounded-[calc(8*var(--u))] border border-white/20 px-[calc(16*var(--u))] py-[calc(10*var(--u))] text-[calc(14*var(--u))] font-medium outline-none transition hover:border-white/70 hover:bg-white/10 focus:border-white focus:bg-white/10 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
             >
               Parcourir un fichier
             </button>
@@ -370,7 +372,7 @@ export function AddGameModal({
                 void scanDirectory();
               }}
               disabled={busy || scanning}
-              className="rounded-lg border border-white/60 bg-white/10 px-4 py-2.5 text-sm font-medium outline-none transition hover:bg-white/20 focus:border-white focus:bg-white/20 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
+              className="rounded-[calc(8*var(--u))] border border-white/60 bg-white/10 px-[calc(16*var(--u))] py-[calc(10*var(--u))] text-[calc(14*var(--u))] font-medium outline-none transition hover:bg-white/20 focus:border-white focus:bg-white/20 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
             >
               {scanning ? "Scan en cours…" : "Scanner un dossier"}
             </button>
@@ -382,7 +384,7 @@ export function AddGameModal({
                 void detectInstalled();
               }}
               disabled={busy || scanning || detecting}
-              className="rounded-lg border border-white/20 px-4 py-2.5 text-sm font-medium outline-none transition hover:border-white/70 hover:bg-white/10 focus:border-white focus:bg-white/10 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
+              className="rounded-[calc(8*var(--u))] border border-white/20 px-[calc(16*var(--u))] py-[calc(10*var(--u))] text-[calc(14*var(--u))] font-medium outline-none transition hover:border-white/70 hover:bg-white/10 focus:border-white focus:bg-white/10 focus:ring-2 focus:ring-white/70 disabled:opacity-40"
             >
               {detecting
                 ? "Détection en cours…"
@@ -391,14 +393,14 @@ export function AddGameModal({
           </div>
 
           {message ? (
-            <p className="text-sm text-white/70" role="alert">
+            <p className="text-[calc(14*var(--u))] text-white/70" role="alert">
               {message}
             </p>
           ) : null}
 
           {results && detected.length > 0 ? (
-            <div className="rounded-xl border border-white/10 bg-black/20">
-              <div className="flex items-center justify-between border-b border-white/10 px-4 py-2 text-xs uppercase tracking-widest text-white/50">
+            <div className="rounded-[calc(12*var(--u))] border border-white/10 bg-black/20">
+              <div className="flex items-center justify-between border-b border-white/10 px-[calc(16*var(--u))] py-[calc(8*var(--u))] text-[max(12px,calc(12*var(--u)))] uppercase tracking-widest text-white/50">
                 <span>{detected.length} jeu(x) détecté(s)</span>
                 <button
                   type="button"
@@ -425,7 +427,7 @@ export function AddGameModal({
               <ul className="max-h-[46vh] overflow-y-auto">
                 {detected.map((game) => (
                   <li key={game.path}>
-                    <label className="flex cursor-pointer items-start gap-3 border-b border-white/5 px-4 py-2.5 last:border-b-0 transition hover:bg-white/5">
+                    <label className="flex cursor-pointer items-start gap-[calc(12*var(--u))] border-b border-white/5 px-[calc(16*var(--u))] py-[calc(10*var(--u))] last:border-b-0 transition hover:bg-white/5">
                       <input
                         type="checkbox"
                         data-gp-focusable=""
@@ -437,18 +439,18 @@ export function AddGameModal({
                             [game.path]: event.target.checked,
                           }))
                         }
-                        className="mt-1 h-4 w-4 shrink-0 accent-white outline-none focus:ring-2 focus:ring-white"
+                        className="mt-[calc(4*var(--u))] h-[calc(16*var(--u))] w-[calc(16*var(--u))] shrink-0 accent-white outline-none focus:ring-2 focus:ring-white"
                       />
                       <span className="min-w-0">
-                        <span className="block truncate text-sm font-semibold">
+                        <span className="block truncate text-[calc(14*var(--u))] font-semibold">
                           {game.title}
                         </span>
-                        <span className="block truncate text-xs text-white/45">
+                        <span className="block truncate text-[max(12px,calc(12*var(--u)))] text-white/60">
                           {game.path}
                         </span>
                       </span>
                       {game.platform ? (
-                        <span className="ml-auto mt-0.5 shrink-0 rounded-full border border-white/20 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-white/65">
+                        <span className="ml-auto mt-[calc(2*var(--u))] shrink-0 rounded-full border border-white/20 px-[calc(8*var(--u))] py-[calc(2*var(--u))] text-[max(10px,calc(10*var(--u)))] font-semibold uppercase tracking-widest text-white/65">
                           {PLATFORM_LABELS[game.platform] ?? game.platform}
                         </span>
                       ) : null}
@@ -460,7 +462,7 @@ export function AddGameModal({
           ) : null}
         </div>
 
-        <footer className="flex items-center justify-end gap-3 border-t border-white/10 px-6 py-4">
+        <footer className="flex items-center justify-end gap-[calc(12*var(--u))] border-t border-white/10 px-[calc(24*var(--u))] py-[calc(16*var(--u))]">
           <button
             type="button"
             data-gp-focusable=""
@@ -469,7 +471,7 @@ export function AddGameModal({
               onClose();
             }}
             disabled={busy}
-            className="rounded-lg px-4 py-2 text-sm text-white/70 outline-none transition hover:text-white focus:text-white focus:ring-2 focus:ring-white/70 disabled:opacity-40"
+            className="rounded-[calc(8*var(--u))] px-[calc(16*var(--u))] py-[calc(8*var(--u))] text-[calc(14*var(--u))] text-white/70 outline-none transition hover:text-white focus:text-white focus:ring-2 focus:ring-white/70 disabled:opacity-40"
           >
             Annuler
           </button>
@@ -481,7 +483,7 @@ export function AddGameModal({
               onImport(selectedPaths);
             }}
             disabled={busy || selectedPaths.length === 0}
-            className="rounded-lg bg-white px-5 py-2 text-sm font-semibold text-[#101828] outline-none transition hover:bg-white/85 focus:ring-2 focus:ring-white/80 focus:ring-offset-2 focus:ring-offset-[#101828] disabled:opacity-40"
+            className="rounded-[calc(8*var(--u))] bg-white px-[calc(20*var(--u))] py-[calc(8*var(--u))] text-[calc(14*var(--u))] font-semibold text-[#101828] outline-none transition hover:bg-white/85 focus:ring-2 focus:ring-white/80 focus:ring-offset-2 focus:ring-offset-[#101828] disabled:opacity-40"
           >
             {busy
               ? "Import…"

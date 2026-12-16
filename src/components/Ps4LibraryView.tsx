@@ -52,12 +52,26 @@ const FRAME_MAX_DT = 0.032;
 const FRAME_START_IMPULSE = 0.35;
 
 // Débord extérieur du cadre autour de la carte complète (jaquette + titre +
-// temps de jeu) : il respire sans jamais toucher le texte.
+// temps de jeu), en unités --u : il respire sans jamais toucher le texte.
 const TILE_FRAME_MARGIN = 10;
+
+/** Valeur courante de --u en pixels (1 px de design en 1920 × 1080). */
+function readUnit(): number {
+  // Une sonde mesure --u : la valeur calculée d'une propriété personnalisée
+  // reste l'expression `min(...vw, ...vh)` et ne donne pas de pixels.
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:absolute;width:calc(1*var(--u));height:0;visibility:hidden;pointer-events:none";
+  document.body.appendChild(probe);
+  const value = probe.getBoundingClientRect().width;
+  probe.remove();
+  return value > 0 ? value : 1;
+}
 
 const ORBIS_BLUE = "#0070D1";
 
-const HINT_ICON = "h-[1.05rem] w-[1.05rem] shrink-0 object-contain";
+const HINT_ICON =
+  "h-[calc(17*var(--u))] w-[calc(17*var(--u))] shrink-0 object-contain";
 
 // Stick gauche : même zone morte stricte et même anti-répétition que les
 // autres fenêtres Orbis.
@@ -262,7 +276,7 @@ function Frame({
     <div
       ref={frameRef}
       aria-hidden="true"
-      className="pointer-events-none absolute left-0 top-0 z-20 rounded-[2px] border-2 border-white shadow-[0_0_18px_rgba(120,190,255,0.38)]"
+      className="pointer-events-none absolute left-0 top-0 z-20 rounded-[calc(2*var(--u))] border-[calc(2*var(--u))] border-white shadow-[0_0_18px_rgba(120,190,255,0.38)]"
       style={{
         width: 0,
         height: 0,
@@ -418,13 +432,13 @@ export function Ps4LibraryView({
   }, [zone, categoryIndex, entered]);
 
   // Cadre de la grille : au-dessus des jaquettes, il englobe toute la carte
-  // avec 10 px de débord et suit la tuile active dans le rail translaté.
+  // avec 10 u de débord et suit la tuile active dans le rail translaté.
   useLayoutEffect(() => {
     if (zone !== 1) return;
     gridFrame.place(
       tileRefs.current[active],
       gridRailRef.current,
-      TILE_FRAME_MARGIN,
+      TILE_FRAME_MARGIN * readUnit(),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zone, active, items.length, columns, entered]);
@@ -739,9 +753,9 @@ export function Ps4LibraryView({
         transitionTimingFunction: ANIM_EASE,
       }}
     >
-      <header className="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-3 px-9 pb-4 pt-6">
+      <header className="flex shrink-0 flex-wrap items-center gap-x-[calc(24*var(--u))] gap-y-[calc(12*var(--u))] px-[calc(36*var(--u))] pb-[calc(16*var(--u))] pt-[calc(24*var(--u))]">
         <h1
-          className="text-[28px] leading-none tracking-wide text-white"
+          className="text-[calc(28*var(--u))] leading-none tracking-wide text-white"
           style={{ ...SST_STYLE, fontWeight: 700 }}
         >
           Bibliothèque
@@ -757,11 +771,11 @@ export function Ps4LibraryView({
           autoComplete="off"
           aria-label="Rechercher un jeu"
           style={{ ...SST_STYLE, fontWeight: 600 }}
-          className="min-w-[15rem] max-w-[22rem] flex-1 rounded-[2px] border border-white/25 bg-[rgba(2,16,41,0.42)] px-4 py-2 text-[14px] text-white outline-none transition-colors duration-150 placeholder:text-white/35 focus:border-white"
+          className="min-w-[calc(240*var(--u))] max-w-[calc(352*var(--u))] flex-1 rounded-[calc(2*var(--u))] border border-white/25 bg-[rgba(2,16,41,0.42)] px-[calc(16*var(--u))] py-[calc(8*var(--u))] text-[calc(14*var(--u))] text-white outline-none transition-colors duration-150 placeholder:text-white/35 focus:border-white"
         />
 
         <div
-          className="flex items-stretch gap-[2px] rounded-[2px] border border-white/25 bg-[rgba(2,16,41,0.42)] p-[2px]"
+          className="flex items-stretch gap-[calc(2*var(--u))] rounded-[calc(2*var(--u))] border border-white/25 bg-[rgba(2,16,41,0.42)] p-[calc(2*var(--u))]"
           role="group"
           aria-label="Trier"
         >
@@ -783,7 +797,7 @@ export function Ps4LibraryView({
                     ? "inset 0 0 0 1px rgba(120,190,255,0.55)"
                     : "none",
               }}
-              className={`rounded-[2px] px-3 py-1.5 text-[12px] transition-colors duration-150 ${
+              className={`rounded-[calc(2*var(--u))] px-[calc(12*var(--u))] py-[calc(6*var(--u))] text-[max(12px,calc(12*var(--u)))] transition-colors duration-150 ${
                 sort === option.id
                   ? "text-white"
                   : "text-white/60 hover:bg-white/10 hover:text-white/90"
@@ -795,7 +809,7 @@ export function Ps4LibraryView({
         </div>
 
         <span
-          className="ml-auto text-[14px] text-white/70"
+          className="ml-auto text-[calc(14*var(--u))] text-white/70"
           style={{ ...SST_STYLE, fontWeight: 700 }}
         >
           {items.length} jeu{items.length > 1 ? "x" : ""}
@@ -804,9 +818,9 @@ export function Ps4LibraryView({
 
       <div className="flex min-h-0 flex-1">
         {/* Colonne des catégories PS4 */}
-        <aside className="flex w-[260px] shrink-0 flex-col px-5 pb-4">
+        <aside className="flex w-[calc(260*var(--u))] shrink-0 flex-col px-[calc(20*var(--u))] pb-[calc(16*var(--u))]">
           <p
-            className="mb-2 px-3 text-[10px] uppercase tracking-[0.26em] text-white/45"
+            className="mb-[calc(8*var(--u))] px-[calc(12*var(--u))] text-[max(10px,calc(10*var(--u)))] uppercase tracking-[0.26em] text-white/60"
             style={{ ...SST_STYLE, fontWeight: 600 }}
           >
             Catégories
@@ -832,13 +846,13 @@ export function Ps4LibraryView({
                     ...SST_STYLE,
                     fontWeight: isActive ? 700 : 600,
                   }}
-                  className={`relative z-10 flex w-full items-center justify-between gap-3 border-t border-white/[0.15] px-3 py-3 text-left text-[15px] transition-colors duration-150 first:border-t-0 ${
+                  className={`relative z-10 flex w-full items-center justify-between gap-[calc(12*var(--u))] border-t border-white/[0.15] px-[calc(12*var(--u))] py-[calc(12*var(--u))] text-left text-[calc(15*var(--u))] transition-colors duration-150 first:border-t-0 ${
                     isActive ? "text-white" : "text-white/60 hover:text-white"
                   }`}
                 >
                   <span>{entry.label}</span>
                   <span
-                    className="text-[12px] text-white/45"
+                    className="text-[max(12px,calc(12*var(--u)))] text-white/60"
                     style={{ ...SST_STYLE, fontWeight: 600 }}
                   >
                     {counts[entry.id]}
@@ -849,12 +863,12 @@ export function Ps4LibraryView({
           </div>
         </aside>
 
-        <div aria-hidden="true" className="my-4 w-px shrink-0 bg-white/[0.15]" />
+        <div aria-hidden="true" className="my-[calc(16*var(--u))] w-px shrink-0 bg-white/[0.15]" />
 
         {/* Grille de tuiles carrées */}
         <div
           ref={gridViewportRef}
-          className="relative min-h-0 flex-1 overflow-hidden px-8 py-4"
+          className="relative min-h-0 flex-1 overflow-hidden px-[calc(32*var(--u))] py-[calc(16*var(--u))]"
         >
           <div
             ref={gridRailRef}
@@ -867,7 +881,7 @@ export function Ps4LibraryView({
             <Frame frameRef={gridFrame.frameRef} visible={zone === 1} />
             {items.length === 0 ? (
               <p
-                className="mt-16 text-center text-[14px] text-white/55"
+                className="mt-[calc(64*var(--u))] text-center text-[calc(14*var(--u))] text-white/55"
                 style={{ ...SST_STYLE, fontWeight: 600 }}
               >
                 Aucun jeu ne correspond à cette recherche.
@@ -875,7 +889,7 @@ export function Ps4LibraryView({
             ) : (
               <div
                 ref={gridRef}
-                className="relative z-10 grid grid-cols-4 gap-x-6 gap-y-7 xl:grid-cols-5"
+                className="relative z-10 grid grid-cols-4 gap-x-[calc(24*var(--u))] gap-y-[calc(28*var(--u))] xl:grid-cols-5"
                 role="list"
               >
                 {items.map((game, index) => {
@@ -904,7 +918,7 @@ export function Ps4LibraryView({
                       }}
                       aria-current={isActive ? "true" : undefined}
                       aria-label={`${game.title} — ${formatPlaytime(game.playtime_seconds)}`}
-                      className="group flex flex-col gap-2 text-left outline-none"
+                      className="group flex flex-col gap-[calc(8*var(--u))] text-left outline-none"
                       style={{
                         transform: isActive ? "scale(1.03)" : "scale(1)",
                         transformOrigin: "center center",
@@ -912,7 +926,7 @@ export function Ps4LibraryView({
                       }}
                     >
                       <span
-                        className={`block aspect-square w-full overflow-hidden rounded-[2px] border bg-white/5 transition-colors duration-150 ${
+                        className={`block aspect-square w-full overflow-hidden rounded-[calc(2*var(--u))] border bg-white/5 transition-colors duration-150 ${
                           isActive ? "border-transparent" : "border-white/25"
                         }`}
                       >
@@ -925,7 +939,7 @@ export function Ps4LibraryView({
                           />
                         ) : (
                           <span
-                            className="flex h-full w-full items-center justify-center text-3xl text-white/40"
+                            className="flex h-full w-full items-center justify-center text-[calc(30*var(--u))] text-white/40"
                             style={{ ...SST_STYLE, fontWeight: 700 }}
                           >
                             {game.title.trim().charAt(0).toUpperCase() || "?"}
@@ -933,13 +947,13 @@ export function Ps4LibraryView({
                         )}
                       </span>
                       <span
-                        className="truncate text-[15px] text-white"
+                        className="truncate text-[calc(15*var(--u))] text-white"
                         style={{ ...SST_STYLE, fontWeight: 700 }}
                       >
                         {game.title}
                       </span>
                       <span
-                        className="-mt-1 truncate text-[12px] text-white/60"
+                        className="-mt-[calc(4*var(--u))] truncate text-[max(12px,calc(12*var(--u)))] text-white/60"
                         style={{ ...SST_STYLE, fontWeight: 600 }}
                       >
                         {formatPlaytime(game.playtime_seconds)}
@@ -953,26 +967,26 @@ export function Ps4LibraryView({
         </div>
       </div>
 
-      <footer className="flex shrink-0 flex-wrap items-center gap-x-7 gap-y-2 border-t border-white/[0.15] px-9 py-3 text-[13px] text-white/70">
-        <span className="flex items-center gap-2">
+      <footer className="flex shrink-0 flex-wrap items-center gap-x-[calc(28*var(--u))] gap-y-[calc(8*var(--u))] border-t border-white/[0.15] px-[calc(36*var(--u))] py-[calc(12*var(--u))] text-[calc(13*var(--u))] text-white/70">
+        <span className="flex items-center gap-[calc(8*var(--u))]">
           <img src="/buttons/PS4_Cross.png" alt="" className={HINT_ICON} />
           <span style={{ ...SST_STYLE, fontWeight: 600 }}>
             {zone === 0 ? "Choisir" : "Lancer"}
           </span>
         </span>
-        <span className="flex items-center gap-2">
+        <span className="flex items-center gap-[calc(8*var(--u))]">
           <img src="/buttons/PS4_Triangle.png" alt="" className={HINT_ICON} />
           <span style={{ ...SST_STYLE, fontWeight: 600 }}>Options</span>
         </span>
-        <span className="flex items-center gap-2">
+        <span className="flex items-center gap-[calc(8*var(--u))]">
           <img src="/buttons/PS4_Circle.png" alt="" className={HINT_ICON} />
           <span style={{ ...SST_STYLE, fontWeight: 600 }}>Retour</span>
         </span>
-        <span className="flex items-center gap-2">
+        <span className="flex items-center gap-[calc(8*var(--u))]">
           <img src="/buttons/PS4_Dpad.png" alt="" className={HINT_ICON} />
           <span style={{ ...SST_STYLE, fontWeight: 600 }}>Parcourir</span>
         </span>
-        <span className="flex items-center gap-1.5">
+        <span className="flex items-center gap-[calc(6*var(--u))]">
           <img src="/buttons/PS4_L1.png" alt="" className={HINT_ICON} />
           <img src="/buttons/PS4_R1.png" alt="" className={HINT_ICON} />
           <span style={{ ...SST_STYLE, fontWeight: 600 }}>

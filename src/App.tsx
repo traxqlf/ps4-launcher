@@ -15,11 +15,11 @@ import {
   playError,
   playLoginJingle,
   playNav,
-  playNotification,
   resumeBgm,
   startLoginTheme,
 } from "./utils/ps4Audio";
 import type { Game } from "./types";
+import { isPermanentTile } from "./utils/permanentTiles";
 import "./App.css";
 
 type BootPhase = "running" | "fading" | "done";
@@ -62,10 +62,6 @@ const LIBRARY_TILE: PermanentTile = {
 // Comme sur PS4, l'accueil ne montre que les jeux les plus récents.
 const RIBBON_LIMIT = 12;
 
-function isPermanentTile(tile: Game | null | undefined): boolean {
-  return Boolean(tile && (tile as Partial<PermanentTile>).isPermanent);
-}
-
 /**
  * Les 12 jeux du ruban : épinglés d'abord (juste après le Store), puis les
  * plus récents, dans l'ordre d'activité.
@@ -96,7 +92,6 @@ function App() {
   // Verrou synchrone du lancement : `busy` n'est pas encore visible pour un
   // second appel qui arrive dans le même tick (clavier + clic + manette).
   const launchInFlightRef = useRef(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [bootPhase, setBootPhase] = useState<BootPhase>("running");
   // Modale « Ajouter un jeu » : fichier seul ou dossier scanné.
@@ -208,12 +203,7 @@ function App() {
       });
 
       setBusy(false);
-      setRefreshing(true);
-      try {
-        await loadArtwork(next[addedIndex].id);
-      } finally {
-        setRefreshing(false);
-      }
+      await loadArtwork(next[addedIndex].id);
     } catch (cause) {
       playError();
       setError(String(cause));
@@ -273,21 +263,6 @@ function App() {
     }
   }
 
-  async function refreshArtwork() {
-    const game = tiles[selectedIndex];
-    if (!game || isPermanentTile(game) || busy || refreshing) return;
-    setRefreshing(true);
-    try {
-      await loadArtwork(game.id);
-      playNotification();
-    } catch (cause) {
-      playError();
-      setError(String(cause));
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
   /** Lance un jeu précis (ruban ou Bibliothèque) et repose le focus dessus. */
   async function launchGame(gameId: string) {
     if (busy || launchInFlightRef.current) return;
@@ -310,17 +285,6 @@ function App() {
       launchInFlightRef.current = false;
       setBusy(false);
     }
-  }
-
-  async function launchSelected() {
-    const tile = tiles[selectedIndex];
-    if (busy || !tile) return;
-
-    // Les tuiles permanentes ne lancent aucun processus : Ps4Home ouvre seul le
-    // Store ou la Bibliothèque.
-    if (isPermanentTile(tile)) return;
-
-    await launchGame(tile.id);
   }
 
   async function deleteSelected() {
@@ -409,9 +373,6 @@ function App() {
     },
   }, { suspendable: true });
 
-  const selected = tiles[selectedIndex] ?? null;
-  const selectedGame = selected && !isPermanentTile(selected) ? selected : null;
-
   return (
     <>
       <Ps4Notification />
@@ -434,11 +395,10 @@ function App() {
           onAdd={() => {
             if (!busy) setAddOpen(true);
           }}
-          onLaunch={launchSelected}
           allGames={games}
           addOpen={addOpen}
           onTogglePin={toggleGamePin}
-          onLaunchGame={(gameId) => launchGame(gameId)}
+          onLaunchGame={launchGame}
           onRequestDelete={requestDelete}
           onConfirmDelete={deleteSelected}
           onCancelDelete={() => setPendingDeleteId(null)}
@@ -446,16 +406,6 @@ function App() {
       ) : null}
       {bootPhase !== "done" ? (
         <BootScreen fading={bootPhase === "fading"} onSkip={finishBoot} />
-      ) : null}
-      {selectedGame && bootPhase === "done" ? (
-        <button
-          type="button"
-          onClick={refreshArtwork}
-          disabled={refreshing}
-          className="fixed bottom-8 left-8 z-30 rounded-full border border-white/20 bg-black/20 px-5 py-2 text-xs font-medium uppercase tracking-widest text-white/60 backdrop-blur transition hover:border-white/60 hover:text-white disabled:opacity-40"
-        >
-          {refreshing ? "Recherche…" : "Actualiser les images"}
-        </button>
       ) : null}
     </>
   );

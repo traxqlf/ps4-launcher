@@ -79,16 +79,33 @@ body.input-mode-gamepad * {
 :root {
   /* 1 px de design vaut 1 px réel en 1920 × 1080, et se réduit avec la fenêtre. */
   --ps4-unit: min(0.0520833vw, 0.0925926vh);
+  /* L'unité est aussi définie à la racine : les surcouches montées hors de
+     `.ps4-app` (notifications, boot, ajout de jeu) doivent suivre la même
+     échelle, sinon elles restent petites sur un écran 4K. */
+  --u: var(--ps4-unit);
+  /* WebView2 : barres, sélections et champs natifs passent en sombre. Sans
+     cette ligne, Windows 11 les peint en clair au milieu de l'interface. */
+  color-scheme: dark;
+}
+
+/* Windows 11 « Effets d'animation » désactivés : on coupe les animations
+   décoratives, comme le fait déjà l'écran de démarrage. */
+@media (prefers-reduced-motion: reduce) {
+  .ps4-screen,
+  .ps4-title,
+  .ps4-phare-border {
+    animation: none !important;
+  }
 }
 
 .ps4-app {
-  --u: var(--ps4-unit);
   font-family: "SST", "SST Light", "Segoe UI", "Segoe UI Light",
     "Helvetica Neue", Helvetica, Arial, sans-serif;
   font-weight: 300;
   background: #04112c;
   color: #fff;
-  text-rendering: optimizeLegibility;
+  /* `optimizeLegibility` activait des ligatures coûteuses et décalait les
+     espaces sous WebView2 : le rendu par défaut est plus fidèle sur Windows. */
   -webkit-font-smoothing: antialiased;
 }
 
@@ -102,6 +119,36 @@ body.input-mode-gamepad * {
   transform: translate(-50%, -50%);
   overflow: hidden;
   animation: ps4-screen-in 500ms ease-out both;
+}
+
+/* Barres de défilement : fines et sombres partout. Sans cette règle,
+   WebView2 (Windows 11) affiche ses barres grises par défaut dans les
+   modales « Ajouter un jeu » et « Audio ». */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.28);
+  border-radius: 4px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.45);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* ─────────────────────────────── Fond ─────────────────────────────── */
@@ -255,6 +302,24 @@ body.input-mode-gamepad * {
   height: calc(128 * var(--u));
   padding: calc(78 * var(--u)) calc(96 * var(--u)) 0;
   z-index: 20;
+}
+
+/* Voile sombre derrière la barre système : sans lui, les libellés blancs
+   disparaissent sur les fonds clairs (jaquettes Portal 2, Hades…). */
+.ps4-topbar::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: calc(210 * var(--u));
+  background: linear-gradient(
+    180deg,
+    rgba(0, 6, 20, 0.62) 0%,
+    rgba(0, 6, 20, 0) 100%
+  );
+  pointer-events: none;
+  z-index: -1;
 }
 
 .ps4-top-left {
@@ -476,15 +541,14 @@ body.input-mode-gamepad * {
   font-size: calc(78 * var(--u));
 }
 
-/* Cases vides décoratives en verre dépoli. */
+/* Cases vides décoratives : simples respirations du ruban. Ni bordure ni
+   flou : huit couches floutées coûtaient cher au GPU de WebView2 et
+   ressemblaient à des tuiles cassées. */
 .ps4-empty {
   flex: none;
   width: calc(200 * var(--u));
   height: calc(200 * var(--u));
-  border: calc(1 * var(--u)) solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.045);
-  box-shadow: inset 0 0 calc(42 * var(--u)) rgba(255, 255, 255, 0.055);
-  backdrop-filter: blur(12px);
+  background: rgba(255, 255, 255, 0.02);
 }
 
 /* Cadre blanc de la tuile phare : 340 × 410, image et bouton Démarrer inclus. */
@@ -547,10 +611,12 @@ body.input-mode-gamepad * {
   opacity: 0.5;
 }
 
+/* Titre du jeu sélectionné : sous la tuile phare, aligné sur son bord gauche,
+   comme sur PS4. Il était auparavant posé à droite de la tuile, sans alignement. */
 .ps4-title-slot {
   position: absolute;
-  left: calc(635 * var(--u));
-  top: calc(405 * var(--u));
+  left: calc(280 * var(--u));
+  top: calc(505 * var(--u));
   z-index: 11;
   width: calc(1180 * var(--u));
   pointer-events: none;
@@ -742,6 +808,21 @@ body.input-mode-gamepad * {
   flex: none;
 }
 
+/* Halo bleu du bouton PS à l'apparition de la notification de trophée (RCO). */
+@keyframes ps4-trophy-ps-flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+}
+
 .ps4-trophy-panel {
   display: block;
   width: 100%;
@@ -920,6 +1001,23 @@ body.input-mode-gamepad * {
   padding: 0 calc(96 * var(--u)) calc(34 * var(--u));
 }
 
+/* Même voile en bas : les raccourcis restent lisibles sur un fond clair. */
+.ps4-footer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(190 * var(--u));
+  background: linear-gradient(
+    0deg,
+    rgba(0, 6, 20, 0.55) 0%,
+    rgba(0, 6, 20, 0) 100%
+  );
+  pointer-events: none;
+  z-index: -1;
+}
+
 .ps4-hints {
   display: flex;
   flex-wrap: wrap;
@@ -994,6 +1092,26 @@ body.input-mode-gamepad * {
   color: #555;
   font-size: calc(22 * var(--u));
   line-height: 1.3;
+}
+
+/* Liste des notifications : barre de défilement fine et discrète. */
+.ps4-notifications-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.3) transparent;
+  overscroll-behavior: contain;
+}
+
+.ps4-notifications-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ps4-notifications-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ps4-notifications-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.3);
+  border-radius: 3px;
 }
 
 /* ─────────────────────── Utilitaires d'animation ─────────────────────── */
@@ -1124,15 +1242,6 @@ body.input-mode-gamepad * {
 .ps4-app button:focus-visible {
   outline: calc(2 * var(--u)) solid rgba(170, 225, 255, 0.95);
   outline-offset: calc(3 * var(--u));
-}
-
-/*
- * Masque le bouton « Actualiser les images » rendu par App.tsx (fichier hors
- * périmètre) : l'action est désormais dans le tiroir d'informations.
- * selector: cible uniquement le bouton direct de #root.
- */
-#root > button.fixed.bottom-8.left-8 {
-  display: none;
 }
 
 /* ───────────────────── Menu Trophées (style Orbis OS) ───────────────────── */

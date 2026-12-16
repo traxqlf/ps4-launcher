@@ -5,8 +5,8 @@
    Un unique cadre blanc glisse d'une ligne à l'autre avec le même ressort
    critiquement amorti que le bandeau de jeux de l'accueil (translate3d).
 
-   La navigation (manette, clavier) reste pilotée par `Ps4Home` via `index` et
-   `onFocusRow` : ce composant ne gère que le rendu et les gestes souris. */
+   La navigation (manette, clavier) reste pilotée par `AudioPanel` via `index`
+   et `onFocusRow` : ce composant ne gère que le rendu et les gestes souris. */
 
 import { useEffect, useRef, useState } from "react";
 import { getInputMode, shouldIgnoreClick } from "../hooks/useGamepad";
@@ -37,7 +37,7 @@ const ORBIS_BLUE_LIGHT = "#0082F3";
 
 // Ligne du Menu rapide : surface nue, filet supérieur, focus géré par le cadre.
 const ROW_BASE =
-  "relative z-10 cursor-pointer border-t border-white/[0.14] px-3 py-3 transition-colors duration-150 ease-out";
+  "relative z-10 cursor-pointer border-t border-white/[0.14] px-[calc(12*var(--u))] py-[calc(12*var(--u))] transition-colors duration-150 ease-out";
 const ROW_IDLE = "hover:bg-white/[0.05]";
 
 function rowClass(active: boolean, extra = ""): string {
@@ -48,7 +48,7 @@ function SectionTitle({ children }: { children: string }) {
   return (
     <p
       style={SST_STYLE}
-      className="text-[10px] font-semibold uppercase tracking-[0.26em] text-white/45"
+      className="text-[max(10px,calc(10*var(--u)))] font-semibold uppercase tracking-[0.26em] text-white/60"
     >
       {children}
     </p>
@@ -61,21 +61,21 @@ function StateBadge({ on }: { on: boolean }) {
     <span
       aria-hidden="true"
       style={SST_STYLE}
-      className={`flex h-[22px] shrink-0 items-center gap-1.5 rounded-[2px] border px-2 text-[10px] font-semibold uppercase tracking-[0.14em] ${
+      className={`flex h-[calc(22*var(--u))] shrink-0 items-center gap-[calc(6*var(--u))] rounded-[calc(2*var(--u))] border px-[calc(8*var(--u))] text-[max(10px,calc(10*var(--u)))] font-semibold uppercase tracking-[0.14em] ${
         on
           ? "border-[#4aa8ff]/80 bg-[#0070D1] text-white shadow-[0_0_10px_rgba(0,130,243,0.45)]"
-          : "border-white/30 bg-black/20 text-white/50"
+          : "border-white/30 bg-black/20 text-white/65"
       }`}
     >
       <span
-        className={`flex h-[11px] w-[11px] items-center justify-center rounded-[1px] border ${
+        className={`flex h-[calc(11*var(--u))] w-[calc(11*var(--u))] items-center justify-center rounded-[calc(1*var(--u))] border ${
           on ? "border-white bg-white" : "border-white/40"
         }`}
       >
         {on ? (
           <svg
             viewBox="0 0 12 12"
-            className="h-[9px] w-[9px]"
+            className="h-[calc(9*var(--u))] w-[calc(9*var(--u))]"
             fill="none"
             stroke="#0b2242"
             strokeWidth="2.4"
@@ -127,20 +127,20 @@ function LevelSlider({
           apply(event.clientX, event.currentTarget);
         }
       }}
-      className="relative h-7 flex-1 cursor-pointer touch-none select-none"
+      className="relative h-[calc(28*var(--u))] flex-1 cursor-pointer touch-none select-none"
     >
-      <span className="absolute inset-x-0 top-1/2 h-[4px] -translate-y-1/2 rounded-[1px] bg-white/15" />
+      <span className="absolute inset-x-0 top-1/2 h-[calc(4*var(--u))] -translate-y-1/2 rounded-[calc(1*var(--u))] bg-white/15" />
       <span
-        className="absolute left-0 top-1/2 h-[4px] -translate-y-1/2 rounded-[1px] shadow-[0_0_8px_rgba(0,130,243,0.55)]"
+        className="absolute left-0 top-1/2 h-[calc(4*var(--u))] -translate-y-1/2 rounded-[calc(1*var(--u))] shadow-[0_0_8px_rgba(0,130,243,0.55)]"
         style={{
           width: `${value}%`,
           background: `linear-gradient(90deg, ${ORBIS_BLUE} 0%, ${ORBIS_BLUE_LIGHT} 100%)`,
         }}
       />
       <span
-        className="absolute top-1/2 h-[14px] w-[6px] -translate-y-1/2 rounded-[1px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.55)]"
+        className="absolute top-1/2 h-[calc(14*var(--u))] w-[calc(6*var(--u))] -translate-y-1/2 rounded-[calc(1*var(--u))] bg-white shadow-[0_0_8px_rgba(255,255,255,0.55)]"
         style={{
-          left: `calc(${value}% + ${3 - 6 * (value / 100)}px)`,
+          left: `calc(${value}% ${3 - 6 * (value / 100) >= 0 ? "+" : "-"} ${Math.abs(3 - 6 * (value / 100))} * var(--u))`,
           transform: "translate(-50%, -50%)",
         }}
       />
@@ -191,17 +191,17 @@ function BandFader({
           apply(event.clientY, event.currentTarget);
         }
       }}
-      className="relative h-[104px] w-[42px] cursor-pointer touch-none select-none"
+      className="relative h-[calc(104*var(--u))] w-[calc(42*var(--u))] cursor-pointer touch-none select-none"
     >
-      <div className="absolute inset-y-[9px] left-1/2 w-[4px] -translate-x-1/2">
-        <span className="absolute inset-0 rounded-[1px] bg-white/15" />
+      <div className="absolute inset-y-[calc(9*var(--u))] left-1/2 w-[calc(4*var(--u))] -translate-x-1/2">
+        <span className="absolute inset-0 rounded-[calc(1*var(--u))] bg-white/15" />
         <span
           aria-hidden="true"
-          className="absolute left-1/2 h-px w-[18px] -translate-x-1/2 bg-white/35"
+          className="absolute left-1/2 h-px w-[calc(18*var(--u))] -translate-x-1/2 bg-white/35"
           style={{ top: "50%" }}
         />
         <span
-          className="absolute left-0 w-full rounded-[1px] shadow-[0_0_8px_rgba(0,130,243,0.55)]"
+          className="absolute left-0 w-full rounded-[calc(1*var(--u))] shadow-[0_0_8px_rgba(0,130,243,0.55)]"
           style={
             value >= 0
               ? {
@@ -217,7 +217,7 @@ function BandFader({
           }
         />
         <span
-          className="absolute left-1/2 h-[7px] w-[16px] -translate-x-1/2 -translate-y-1/2 rounded-[1px] bg-white shadow-[0_0_8px_rgba(255,255,255,0.55)]"
+          className="absolute left-1/2 h-[calc(7*var(--u))] w-[calc(16*var(--u))] -translate-x-1/2 -translate-y-1/2 rounded-[calc(1*var(--u))] bg-white shadow-[0_0_8px_rgba(255,255,255,0.55)]"
           style={{ top: `${50 - (value / 12) * 50}%` }}
         />
       </div>
@@ -470,7 +470,7 @@ export function AudioSettingsModal({
       />
 
       <div
-        className="absolute right-0 top-0 flex w-[440px] max-w-full flex-col border-l border-white/[0.18] text-white"
+        className="absolute right-0 top-0 flex w-[calc(440*var(--u))] max-w-full flex-col border-l border-white/[0.18] text-white"
         style={{
           ...SST_STYLE,
           height: "100vh",
@@ -488,13 +488,13 @@ export function AudioSettingsModal({
           willChange: "transform",
         }}
       >
-        <header className="shrink-0 px-5 pb-4 pt-5">
+        <header className="shrink-0 px-[calc(20*var(--u))] pb-[calc(16*var(--u))] pt-[calc(20*var(--u))]">
           <h2
             id="audio-title"
             className="leading-tight text-white"
             style={{
               fontFamily: "'SST', sans-serif",
-              fontSize: "26px",
+              fontSize: "max(16px, calc(26 * var(--u)))",
               fontWeight: 300,
             }}
           >
@@ -502,25 +502,25 @@ export function AudioSettingsModal({
           </h2>
           <p
             style={SST_STYLE}
-            className="mt-1 text-[11px] text-white/50"
+            className="mt-[calc(4*var(--u))] text-[max(12px,calc(12*var(--u)))] text-white/60"
           >
             Égaliseur · aperçu en direct
           </p>
         </header>
 
-        <div className="flex-1 overflow-y-auto px-5 pb-5">
+        <div className="flex-1 overflow-y-auto px-[calc(20*var(--u))] pb-[calc(20*var(--u))]">
           <div ref={contentRef} className="relative">
             {/* Cadre blanc unique : glisse et s'étire d'une ligne à l'autre. */}
             <div
               ref={frameRef}
               aria-hidden="true"
-              className="pointer-events-none absolute left-0 top-0 z-0 rounded-[1px] border-2 border-white bg-white/[0.10] shadow-[0_0_18px_rgba(120,190,255,0.38)]"
+              className="pointer-events-none absolute left-0 top-0 z-0 rounded-[calc(1*var(--u))] border-[calc(2*var(--u))] border-white bg-white/[0.10] shadow-[0_0_18px_rgba(120,190,255,0.38)]"
               style={{ width: 0, height: 0, willChange: "transform" }}
             />
 
             <SectionTitle>Niveaux généraux</SectionTitle>
 
-            <div className="mt-2">
+            <div className="mt-[calc(8*var(--u))]">
               {/* 0 — Muet */}
               <div
                 ref={attachRow(0)}
@@ -533,13 +533,13 @@ export function AudioSettingsModal({
                   onFocusRow(0);
                   onToggleMute();
                 }}
-                className={`flex items-center justify-between gap-2.5 ${rowClass(
+                className={`flex items-center justify-between gap-[calc(10*var(--u))] ${rowClass(
                   index === 0,
                 )}`}
               >
                 <span
                   style={SST_STYLE}
-                  className="text-[14px] font-light text-white/90"
+                  className="text-[max(12px,calc(14*var(--u)))] font-light text-white/90"
                 >
                   Muet
                 </span>
@@ -556,21 +556,21 @@ export function AudioSettingsModal({
                 }}
                 className={rowClass(index === 1)}
               >
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline justify-between gap-[calc(8*var(--u))]">
                   <span
                     style={SST_STYLE}
-                    className="text-[14px] font-light text-white/90"
+                    className="text-[max(12px,calc(14*var(--u)))] font-light text-white/90"
                   >
                     Musique de thème
                   </span>
                   <span
                     style={SST_STYLE}
-                    className="text-[11px] text-white/55"
+                    className="text-[max(11px,calc(11*var(--u)))] text-white/55"
                   >
                     {themePercent} %
                   </span>
                 </div>
-                <div className="mt-1 flex items-center">
+                <div className="mt-[calc(4*var(--u))] flex items-center">
                   <LevelSlider
                     label="Volume de la musique de thème"
                     value={themePercent}
@@ -590,21 +590,21 @@ export function AudioSettingsModal({
                 }}
                 className={rowClass(index === 2)}
               >
-                <div className="flex items-baseline justify-between gap-2">
+                <div className="flex items-baseline justify-between gap-[calc(8*var(--u))]">
                   <span
                     style={SST_STYLE}
-                    className="text-[14px] font-light text-white/90"
+                    className="text-[max(12px,calc(14*var(--u)))] font-light text-white/90"
                   >
                     Effets système
                   </span>
                   <span
                     style={SST_STYLE}
-                    className="text-[11px] text-white/55"
+                    className="text-[max(11px,calc(11*var(--u)))] text-white/55"
                   >
                     {effectsPercent} %
                   </span>
                 </div>
-                <div className="mt-1 flex items-center">
+                <div className="mt-[calc(4*var(--u))] flex items-center">
                   <LevelSlider
                     label="Volume des effets système"
                     value={effectsPercent}
@@ -629,13 +629,13 @@ export function AudioSettingsModal({
                   onFocusRow(3);
                   onToggleNormalization();
                 }}
-                className={`flex items-center justify-between gap-2.5 ${rowClass(
+                className={`flex items-center justify-between gap-[calc(10*var(--u))] ${rowClass(
                   index === 3,
                 )}`}
               >
                 <span
                   style={SST_STYLE}
-                  className="text-[14px] font-light text-white/90"
+                  className="text-[max(12px,calc(14*var(--u)))] font-light text-white/90"
                 >
                   Normalisation auto
                 </span>
@@ -643,11 +643,11 @@ export function AudioSettingsModal({
               </div>
             </div>
 
-            <div className="mt-5 flex items-baseline justify-between gap-2">
+            <div className="mt-[calc(20*var(--u))] flex items-baseline justify-between gap-[calc(8*var(--u))]">
               <SectionTitle>Égaliseur</SectionTitle>
               <span
                 style={SST_STYLE}
-                className="text-[10px] uppercase tracking-[0.2em] text-white/35"
+                className="text-[max(11px,calc(11*var(--u)))] uppercase tracking-[0.2em] text-white/55"
               >
                 3 bandes
               </span>
@@ -655,7 +655,7 @@ export function AudioSettingsModal({
 
             {/* 4 — Préréglages */}
             <div
-              className="mt-2 cursor-pointer"
+              className="mt-[calc(8*var(--u))] cursor-pointer"
               onMouseEnter={() => hoverRow(4)}
               onClick={(event) => {
                 if (shouldIgnoreClick(event)) return;
@@ -664,7 +664,7 @@ export function AudioSettingsModal({
             >
               <div
                 ref={attachRow(4)}
-                className="flex gap-[2px] rounded-[1px] p-[2px]"
+                className="flex gap-[calc(2*var(--u))] rounded-[calc(1*var(--u))] p-[calc(2*var(--u))]"
               >
                 {EQ_PRESETS.map((preset) => {
                   const active =
@@ -681,7 +681,7 @@ export function AudioSettingsModal({
                       }}
                       onMouseEnter={() => hoverRow(4)}
                       style={SST_STYLE}
-                      className={`flex-1 rounded-[2px] px-1 py-[7px] text-[11px] font-medium transition-colors duration-150 ${
+                      className={`flex-1 rounded-[calc(2*var(--u))] px-[calc(4*var(--u))] py-[calc(7*var(--u))] text-[max(11px,calc(11*var(--u)))] font-medium transition-colors duration-150 ${
                         active
                           ? "bg-[#0070D1] text-white shadow-[inset_0_0_0_1px_rgba(120,190,255,0.55)]"
                           : "bg-transparent text-white/55 hover:bg-white/10 hover:text-white/85"
@@ -694,7 +694,7 @@ export function AudioSettingsModal({
               </div>
             </div>
 
-            <div className="mt-3 flex items-start justify-around gap-2 border-t border-white/[0.14] pt-3">
+            <div className="mt-[calc(12*var(--u))] flex items-start justify-around gap-[calc(8*var(--u))] border-t border-white/[0.14] pt-[calc(12*var(--u))]">
               {BANDS.map((band) => {
                 const value =
                   band.band === "low"
@@ -705,12 +705,12 @@ export function AudioSettingsModal({
                 return (
                   <div
                     key={band.band}
-                    className="flex w-[86px] flex-col items-center"
+                    className="flex w-[calc(86*var(--u))] flex-col items-center"
                     onMouseEnter={() => hoverRow(band.index)}
                   >
                     <span
                       style={SST_STYLE}
-                      className="mb-1 text-[11px] text-white/80"
+                      className="mb-[calc(4*var(--u))] text-[max(11px,calc(11*var(--u)))] text-white/80"
                     >
                       {value > 0 ? `+${value}` : value} dB
                     </span>
@@ -724,13 +724,13 @@ export function AudioSettingsModal({
                     </div>
                     <span
                       style={SST_STYLE}
-                      className="mt-1.5 text-[11px] text-white/85"
+                      className="mt-[calc(6*var(--u))] text-[max(11px,calc(11*var(--u)))] text-white/85"
                     >
                       {band.label}
                     </span>
                     <span
                       style={SST_STYLE}
-                      className="text-[10px] text-white/35"
+                      className="text-[max(11px,calc(11*var(--u)))] text-white/55"
                     >
                       {band.freq}
                     </span>
@@ -741,13 +741,13 @@ export function AudioSettingsModal({
           </div>
         </div>
 
-        <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.14] px-5 py-3 text-[11px] text-white/45">
+        <footer className="flex shrink-0 items-center justify-between gap-[calc(8*var(--u))] border-t border-white/[0.14] px-[calc(20*var(--u))] py-[calc(12*var(--u))] text-[max(11px,calc(11*var(--u)))] text-white/60">
           <span style={SST_STYLE}>↑↓ · ←→ · glisser</span>
-          <span style={SST_STYLE} className="flex items-center gap-1.5">
+          <span style={SST_STYLE} className="flex items-center gap-[calc(6*var(--u))]">
             <img
               src="/buttons/PS4_Circle.png"
               alt=""
-              className="h-3.5 w-3.5 object-contain opacity-80"
+              className="h-[calc(14*var(--u))] w-[calc(14*var(--u))] object-contain opacity-80"
             />
             Fermer
           </span>

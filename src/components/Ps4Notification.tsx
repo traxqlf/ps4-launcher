@@ -1,49 +1,41 @@
 import { useEffect, useState } from "react";
 import { isBgmMuted, playNotification } from "../utils/ps4Audio";
+import {
+  dequeueNotification,
+  getNotificationSnapshot,
+  markNotificationsRead,
+  notify,
+  recordNotification,
+  removeNotification,
+  subscribeHistory,
+  subscribeQueue,
+  type NotificationSnapshot,
+  type Ps4NotificationIcon,
+  type Ps4NotificationItem,
+} from "../utils/notificationStore";
 
 /**
- * Bandeau de notification façon Orbis OS : glisse depuis le bord gauche, reste
- * 4 secondes, puis repart hors écran. Une seule notification à la fois, les
- * suivantes attendent en file.
+ * Notifications façon Orbis OS : bandeau qui glisse depuis le bord gauche,
+ * reste 4 secondes, puis repart hors écran (une seule à la fois, les suivantes
+ * attendent en file) + historique persistant consultable dans la liste des
+ * notifications ouverte depuis le menu rapide. Chaque entrée est horodatée et
+ * garde son état « lue / non lue » jusqu'à l'ouverture de la liste.
  */
 
-export type Ps4NotificationIcon =
-  | "gamepad"
-  | "gamepad-off"
-  | "game"
-  | "playtime"
-  | "info";
-
-export interface Ps4NotificationInput {
-  title: string;
-  subtitle?: string;
-  icon?: Ps4NotificationIcon;
-}
-
-interface Ps4NotificationItem extends Ps4NotificationInput {
-  id: number;
-}
+export { markNotificationsRead, notify, recordNotification, removeNotification };
 
 const DISPLAY_MS = 4000;
 const SLIDE_MS = 420;
-// Au-delà, on jette les plus anciennes : une rafale d'événements ne doit pas
-// faire défiler un bandeau pendant des minutes.
-const MAX_QUEUE = 8;
 
-const queue: Ps4NotificationItem[] = [];
-const listeners = new Set<() => void>();
-let nextId = 0;
-
-function publish() {
-  for (const listener of listeners) listener();
-}
-
-/** Ajoute une notification à la file ; elle s'affiche dès que la place est libre. */
-export function notify(input: Ps4NotificationInput) {
-  nextId += 1;
-  queue.push({ icon: "info", ...input, id: nextId });
-  while (queue.length > MAX_QUEUE) queue.shift();
-  publish();
+/** Historique + compteur de notifications non lues, réactif pour React. */
+export function useNotificationHistory(): NotificationSnapshot {
+  const [value, setValue] = useState(getNotificationSnapshot);
+  useEffect(() => {
+    const listener = () => setValue(getNotificationSnapshot());
+    setValue(getNotificationSnapshot());
+    return subscribeHistory(listener);
+  }, []);
+  return value;
 }
 
 /** Nom lisible d'une manette : « DualSense Wireless Controller ». */
@@ -54,7 +46,7 @@ function describeGamepad(gamepad: Gamepad | null | undefined): string {
 
 function GamepadIcon({ off }: { off: boolean }) {
   return (
-    <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-[calc(20*var(--u))] w-[calc(20*var(--u))]" fill="none" aria-hidden="true">
       <path
         d="M7.5 7h9a4.5 4.5 0 0 1 4.37 3.4l.9 3.6a2.7 2.7 0 0 1-4.72 2.5L15.6 15H8.4l-1.45 1.5a2.7 2.7 0 0 1-4.72-2.5l.9-3.6A4.5 4.5 0 0 1 7.5 7Z"
         stroke="currentColor"
@@ -83,7 +75,7 @@ function GamepadIcon({ off }: { off: boolean }) {
 
 function GameIcon() {
   return (
-    <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-[calc(20*var(--u))] w-[calc(20*var(--u))]" fill="none" aria-hidden="true">
       <rect
         x="3.2"
         y="4.6"
@@ -107,7 +99,7 @@ function GameIcon() {
 
 function PlaytimeIcon() {
   return (
-    <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-[calc(20*var(--u))] w-[calc(20*var(--u))]" fill="none" aria-hidden="true">
       <circle cx="12" cy="12" r="8.4" stroke="currentColor" strokeWidth="1.6" />
       <path
         d="M12 7.6V12l3 1.9"
@@ -122,7 +114,7 @@ function PlaytimeIcon() {
 
 function InfoIcon() {
   return (
-    <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" aria-hidden="true">
+    <svg viewBox="0 0 24 24" className="h-[calc(20*var(--u))] w-[calc(20*var(--u))]" fill="none" aria-hidden="true">
       <circle cx="12" cy="12" r="8.4" stroke="currentColor" strokeWidth="1.6" />
       <path
         d="M12 11v5.2"
@@ -135,7 +127,27 @@ function InfoIcon() {
   );
 }
 
-function NotificationIcon({ icon }: { icon: Ps4NotificationIcon }) {
+function TrophyIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-[calc(20*var(--u))] w-[calc(20*var(--u))]" fill="none" aria-hidden="true">
+      <path
+        d="M8 4.6h8v4.6a4 4 0 0 1-8 0V4.6Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8 6.2H5.4v1.5A2.8 2.8 0 0 0 8 10.4M16 6.2h2.6v1.5A2.8 2.8 0 0 1 16 10.4M12 13.2V16.4M9.8 16.4h4.4v3.1H9.8zM8.6 19.5h6.8"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function NotificationIcon({ icon }: { icon: Ps4NotificationIcon }) {
   switch (icon) {
     case "gamepad":
       return <GamepadIcon off={false} />;
@@ -145,6 +157,8 @@ function NotificationIcon({ icon }: { icon: Ps4NotificationIcon }) {
       return <GameIcon />;
     case "playtime":
       return <PlaytimeIcon />;
+    case "trophy":
+      return <TrophyIcon />;
     default:
       return <InfoIcon />;
   }
@@ -158,16 +172,13 @@ export function Ps4Notification() {
 
   useEffect(() => {
     const listener = () => setVersion((value) => value + 1);
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
+    return subscribeQueue(listener);
   }, []);
 
   // Dépilement : une notification à la fois, la file attend son tour.
   useEffect(() => {
     if (current) return;
-    const next = queue.shift();
+    const next = dequeueNotification();
     if (!next) return;
     setShown(false);
     setCurrent(next);
@@ -226,27 +237,27 @@ export function Ps4Notification() {
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed left-0 top-8 z-[60] will-change-transform"
+      className="pointer-events-none fixed left-0 top-[calc(32*var(--u))] z-[60] will-change-transform"
       style={{
         transform: shown ? "translateX(0)" : "translateX(-100%)",
         transition: `transform ${SLIDE_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
       }}
     >
       {current ? (
-        <div className="relative flex w-[21rem] items-center gap-3 rounded-r-xl bg-[#101828]/90 py-3 pl-5 pr-6 shadow-[0_18px_40px_rgba(0,0,0,0.55)] backdrop-blur-md">
+        <div className="relative flex w-[calc(336*var(--u))] items-center gap-[calc(12*var(--u))] rounded-r-[calc(12*var(--u))] bg-[#101828]/90 py-[calc(12*var(--u))] pl-[calc(20*var(--u))] pr-[calc(24*var(--u))] shadow-[0_calc(18*var(--u))_calc(40*var(--u))_rgba(0,0,0,0.55)] backdrop-blur-md">
           <span
             aria-hidden="true"
-            className="absolute left-0 top-1/2 h-11 w-[3px] -translate-y-1/2 rounded-r-full bg-white"
+            className="absolute left-0 top-1/2 h-[calc(44*var(--u))] w-[calc(3*var(--u))] -translate-y-1/2 rounded-r-full bg-white"
           />
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/10 text-white">
+          <span className="flex h-[calc(40*var(--u))] w-[calc(40*var(--u))] shrink-0 items-center justify-center rounded-full bg-white/10 text-white">
             <NotificationIcon icon={current.icon ?? "info"} />
           </span>
           <div className="min-w-0">
-            <p className="truncate text-sm font-bold leading-tight text-white">
+            <p className="truncate text-[calc(14*var(--u))] font-bold leading-tight text-white">
               {current.title}
             </p>
             {current.subtitle ? (
-              <p className="mt-0.5 truncate text-xs font-normal text-white/65">
+              <p className="mt-[calc(2*var(--u))] truncate text-[max(12px,calc(12*var(--u)))] font-normal text-white/65">
                 {current.subtitle}
               </p>
             ) : null}
