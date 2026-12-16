@@ -19,6 +19,13 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
       - run: npm install
+      - name: Linter le frontend
+        run: npm run lint
+      - name: Tester le frontend
+        run: npm test
+      - name: Lancer les tests Rust
+        working-directory: src-tauri
+        run: cargo test
       - name: Compiler le launcher Windows
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
