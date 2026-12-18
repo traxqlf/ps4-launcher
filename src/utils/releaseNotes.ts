@@ -1,0 +1,58 @@
+/**
+ * Notes de mise à jour affichées une fois au lancement, après l'installation
+ * d'une nouvelle version. La version courante vient de package.json : ajouter
+ * une entrée à RELEASE_NOTES à chaque nouvelle version publiée.
+ */
+
+import packageJson from "../../package.json";
+
+export interface ReleaseNote {
+  /** Version concernée, au format de package.json (ex. « 1.0.3 »). */
+  version: string;
+  /** Points clés présentés dans la note de mise à jour. */
+  highlights: string[];
+}
+
+/** Version de l'application, lue dans package.json au moment du build. */
+export const APP_VERSION: string = packageJson.version;
+
+/** Clé localStorage de la dernière version dont la note a été vue. */
+export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
+
+export const RELEASE_NOTES: ReleaseNote[] = [
+  {
+    version: "1.0.3",
+    highlights: [
+      "Une note de mise à jour s'affiche au lancement après chaque nouvelle version.",
+      "Écran Trophées : le cadre blanc est corrigé pendant le chargement et la dernière ligne n'est plus coupée.",
+      "Accueil réorganisé en composants plus légers, pour une navigation plus stable.",
+      "Contrôles automatiques renforcés avant chaque publication : lint, tests frontend et tests Rust.",
+      "Licence MIT et mentions légales ajoutées au projet.",
+    ],
+  },
+];
+
+/** Note correspondant à une version, ou null si aucune note n'est définie. */
+export function getReleaseNote(version: string): ReleaseNote | null {
+  return RELEASE_NOTES.find((note) => note.version === version) ?? null;
+}
+
+/** Vrai si la note de cette version a déjà été vue sur cet appareil. */
+export function hasSeenUpdateNote(version: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(UPDATE_NOTE_STORAGE_KEY) === version;
+  } catch {
+    return false;
+  }
+}
+
+/** Mémorise la version dont la note a été vue (localStorage si disponible). */
+export function markUpdateNoteSeen(version: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(UPDATE_NOTE_STORAGE_KEY, version);
+  } catch {
+    // localStorage indisponible : la note reviendra au prochain lancement.
+  }
+}

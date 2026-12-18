@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useHomeModals, type HomeModalsOptions } from "./useHomeModals";
+import {
+  APP_VERSION,
+  hasSeenUpdateNote,
+  UPDATE_NOTE_STORAGE_KEY,
+} from "../utils/releaseNotes";
 import type { Game } from "../types";
 
 const mocks = vi.hoisted(() => ({
@@ -49,6 +54,7 @@ let nextFrameId = 1;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  window.localStorage.clear();
   frames = new Map();
   nextFrameId = 1;
   vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
@@ -198,6 +204,45 @@ describe("useHomeModals", () => {
     rerender();
     expect(result.current.trophiesOpen).toBe(false);
     expect(result.current.optionsGame).toBeNull();
+  });
+
+  it("affiche la note de mise à jour une fois quand l'accueil est prêt", () => {
+    const { result } = renderHook(() =>
+      useHomeModals(makeProps({ ready: true })),
+    );
+
+    expect(result.current.updateNoteOpen).toBe(true);
+    expect(result.current.updateNote?.version).toBe(APP_VERSION);
+    expect(result.current.modalOpen).toBe(true);
+    expect(hasSeenUpdateNote(APP_VERSION)).toBe(false);
+
+    act(() => result.current.closeUpdateNote());
+    expect(result.current.updateNoteOpen).toBe(false);
+    expect(result.current.modalOpen).toBe(false);
+    expect(result.current.modalGuard).toBe(true);
+    expect(hasSeenUpdateNote(APP_VERSION)).toBe(true);
+    expect(window.localStorage.getItem(UPDATE_NOTE_STORAGE_KEY)).toBe(
+      APP_VERSION,
+    );
+
+    const second = renderHook(() =>
+      useHomeModals(makeProps({ ready: true })),
+    );
+    expect(second.result.current.updateNoteOpen).toBe(false);
+    expect(second.result.current.modalOpen).toBe(false);
+  });
+
+  it("n'ouvre pas la note avant la fin du boot ni pendant une partie", () => {
+    const notReady = renderHook(() => useHomeModals(makeProps()));
+    expect(notReady.result.current.updateNote?.version).toBe(APP_VERSION);
+    expect(notReady.result.current.updateNoteOpen).toBe(false);
+    notReady.unmount();
+
+    const inGame = renderHook(() =>
+      useHomeModals(makeProps({ ready: true, gameplayActive: true })),
+    );
+    expect(inGame.result.current.updateNoteOpen).toBe(false);
+    expect(hasSeenUpdateNote(APP_VERSION)).toBe(false);
   });
 
   it("annule la garde quand une autre modale s'ouvre et nettoie au démontage", () => {

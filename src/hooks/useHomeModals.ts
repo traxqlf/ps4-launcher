@@ -10,12 +10,23 @@ import { useModalGamepadGuard } from "./useModalGamepadGuard";
 import { usePanelMirrors, type PanelMirrors } from "./usePanelMirrors";
 import { isPermanentTile } from "../utils/permanentTiles";
 import { playEnterMenu } from "../utils/ps4Audio";
+import {
+  APP_VERSION,
+  getReleaseNote,
+  hasSeenUpdateNote,
+  markUpdateNoteSeen,
+  type ReleaseNote,
+} from "../utils/releaseNotes";
 import type { Game } from "../types";
 
 export interface HomeModalsOptions {
   selected: Game | null;
   /** Modale « Ajouter un jeu » rendue par App : elle compte dans le verrou. */
   addOpen: boolean;
+  /** Faux pendant le fondu du boot : la note de mise à jour attend l'accueil. */
+  ready?: boolean;
+  /** Vrai pendant un lancement ou une session de jeu : jamais de note. */
+  gameplayActive?: boolean;
 }
 
 export interface HomeModals extends PanelMirrors {
@@ -26,6 +37,10 @@ export interface HomeModals extends PanelMirrors {
   profileOpen: boolean;
   optionsGame: Game | null;
   libraryOpen: boolean;
+  /** Note de mise à jour affichée au lancement, une fois par version. */
+  updateNoteOpen: boolean;
+  updateNote: ReleaseNote | null;
+  closeUpdateNote: () => void;
   modalGuard: boolean;
   /** Une modale, la Bibliothèque ou « Ajouter un jeu » est ouverte. */
   modalOpen: boolean;
@@ -44,7 +59,11 @@ export interface HomeModals extends PanelMirrors {
 export function useHomeModals({
   selected,
   addOpen,
+  ready = false,
+  gameplayActive = false,
 }: HomeModalsOptions): HomeModals {
+  const releaseNote = getReleaseNote(APP_VERSION);
+  const [updateNoteOpen, setUpdateNoteOpen] = useState(false);
   const [trophiesOpen, setTrophiesOpen] = useState(false);
   // Jeu dont la liste de trophées est ouverte.
   const [trophiesTarget, setTrophiesTarget] = useState<Game | null>(null);
@@ -57,9 +76,10 @@ export function useHomeModals({
 
   const canOpenTrophies = selected !== null && selected.steam_appid !== null;
   // Toute fenêtre posée sur l'accueil (Trophées, Profil, Options de lancement,
-  // Audio, Menu rapide, Notifications, Bibliothèque, Ajouter un jeu) fige le
-  // ruban et les hooks globaux.
+  // Audio, Menu rapide, Notifications, Bibliothèque, Ajouter un jeu, note de
+  // mise à jour) fige le ruban et les hooks globaux.
   const modalOpen =
+    updateNoteOpen ||
     trophiesOpen ||
     profileOpen ||
     optionsGame !== null ||
@@ -71,6 +91,20 @@ export function useHomeModals({
   const { modalGuard, realGamepads, armModalGuard } = useModalGamepadGuard({
     modalOpen,
   });
+
+  // Note de mise à jour : une seule fois par version, quand l'accueil est prêt
+  // et hors lancement de jeu. Elle n'est marquée vue qu'à sa fermeture.
+  useEffect(() => {
+    if (!ready || gameplayActive || !releaseNote) return;
+    if (hasSeenUpdateNote(releaseNote.version)) return;
+    setUpdateNoteOpen(true);
+  }, [ready, gameplayActive, releaseNote]);
+
+  function closeUpdateNote() {
+    if (releaseNote) markUpdateNoteSeen(releaseNote.version);
+    armModalGuard();
+    setUpdateNoteOpen(false);
+  }
 
   function openTrophies() {
     if (!canOpenTrophies) return;
@@ -130,6 +164,9 @@ export function useHomeModals({
     profileOpen,
     optionsGame,
     libraryOpen,
+    updateNoteOpen,
+    updateNote: releaseNote,
+    closeUpdateNote,
     modalGuard,
     modalOpen,
     realGamepads,

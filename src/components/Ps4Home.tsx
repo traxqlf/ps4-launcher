@@ -94,7 +94,12 @@ export function Ps4Home({
 
   useArtworkPreload(displayGames);
 
-  const modals = useHomeModals({ selected, addOpen });
+  const modals = useHomeModals({
+    selected,
+    addOpen,
+    ready,
+    gameplayActive: launchingGame !== null || gameSessionActive,
+  });
   const {
     audioOpen,
     canOpenTrophies,

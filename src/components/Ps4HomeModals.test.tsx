@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   LaunchOptionsModal: vi.fn((_props: unknown) => null),
   TrophyModal: vi.fn((_props: unknown) => null),
   ProfileModal: vi.fn((_props: unknown) => null),
+  Ps4UpdateNote: vi.fn((_props: unknown) => null),
 }));
 
 vi.mock("./AudioPanel", () => ({ AudioPanel: mocks.AudioPanel }));
@@ -25,6 +26,7 @@ vi.mock("./LaunchOptionsModal", () => ({
 }));
 vi.mock("./TrophyModal", () => ({ TrophyModal: mocks.TrophyModal }));
 vi.mock("./ProfileModal", () => ({ ProfileModal: mocks.ProfileModal }));
+vi.mock("./Ps4UpdateNote", () => ({ Ps4UpdateNote: mocks.Ps4UpdateNote }));
 
 function makeGame(overrides: Partial<Game> = {}): Game {
   return {
@@ -63,6 +65,9 @@ function makeModals(overrides: Partial<ModalsView> = {}): ModalsView {
     audioOpen: false,
     optionsGame: null,
     libraryOpen: false,
+    updateNoteOpen: false,
+    updateNote: null,
+    closeUpdateNote: vi.fn(),
     realGamepads: vi.fn(() => []),
     audioPanelRef: { current: { open: vi.fn(), close: vi.fn() } },
     quickHubRef: { current: { handlePsButton: vi.fn() } },
@@ -163,6 +168,7 @@ describe("Ps4HomeModals", () => {
     expect(mocks.LaunchOptionsModal).not.toHaveBeenCalled();
     expect(mocks.TrophyModal).not.toHaveBeenCalled();
     expect(mocks.ProfileModal).not.toHaveBeenCalled();
+    expect(mocks.Ps4UpdateNote).not.toHaveBeenCalled();
 
     const modals = makeModals({ trophiesOpen: true });
     rerender(
@@ -251,6 +257,18 @@ describe("Ps4HomeModals", () => {
     expect(propsOf(mocks.TrophyModal)).toEqual({
       game: OTHER,
       onClose: targeted.closeTrophies,
+    });
+  });
+
+  it("affiche la note de mise à jour quand elle est ouverte", () => {
+    const note = { version: "1.0.3", highlights: ["Nouveauté"] };
+    const modals = makeModals({ updateNoteOpen: true, updateNote: note });
+    render(<Ps4HomeModals {...makeProps({ modals })} />);
+
+    expect(propsOf(mocks.Ps4UpdateNote)).toEqual({
+      note,
+      getGamepads: modals.realGamepads,
+      onClose: modals.closeUpdateNote,
     });
   });
 

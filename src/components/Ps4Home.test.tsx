@@ -11,7 +11,13 @@ import type { QuickMenuHub } from "./QuickMenuHub";
 import type { TrophyToastQueue } from "./TrophyToastQueue";
 import type { AudioPanel } from "./AudioPanel";
 import type { SystemUpdate } from "./SystemUpdate";
+import type { Ps4UpdateNote } from "./Ps4UpdateNote";
 import type { TrophyReport } from "./trophyHelpers";
+import {
+  APP_VERSION,
+  hasSeenUpdateNote,
+  UPDATE_NOTE_STORAGE_KEY,
+} from "../utils/releaseNotes";
 import type { GamepadHandlers } from "../hooks/useGamepad";
 import type { Game } from "../types";
 
@@ -51,6 +57,7 @@ const mocks = vi.hoisted(() => {
     handleThemeState,
     setProfile,
     SystemUpdate: component(),
+    Ps4UpdateNote: component(),
     InfoDrawer: component(),
     FunctionBar: component(),
     Ps4Ribbon: component(),
@@ -109,6 +116,7 @@ vi.mock("../hooks/useArtworkPreload", () => ({
   useArtworkPreload: mocks.useArtworkPreload,
 }));
 vi.mock("./SystemUpdate", () => ({ SystemUpdate: mocks.SystemUpdate }));
+vi.mock("./Ps4UpdateNote", () => ({ Ps4UpdateNote: mocks.Ps4UpdateNote }));
 vi.mock("./InfoDrawer", () => ({ InfoDrawer: mocks.InfoDrawer }));
 vi.mock("./FunctionBar", () => ({ FunctionBar: mocks.FunctionBar }));
 vi.mock("./Ps4Ribbon", () => ({ Ps4Ribbon: mocks.Ps4Ribbon }));
@@ -215,6 +223,8 @@ function handlers(): GamepadHandlers {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Note de mise à jour déjà vue : les tests existants gardent l'accueil libre.
+  window.localStorage.setItem(UPDATE_NOTE_STORAGE_KEY, APP_VERSION);
   mocks.invoke.mockResolvedValue([]);
   mocks.close.mockResolvedValue(undefined);
   mocks.openUrl.mockResolvedValue(undefined);
@@ -492,6 +502,22 @@ describe("Ps4Home", () => {
     );
     act(() => toastQueue.onTrophyReport({ gameId: "alpha", report }));
     expect(drawerProps().report).toBe(report);
+  });
+
+  it("affiche la note de mise à jour au lancement puis la ferme", () => {
+    window.localStorage.removeItem(UPDATE_NOTE_STORAGE_KEY);
+    render(<Ps4Home {...makeProps()} />);
+
+    const updateNote = lastProps<ComponentProps<typeof Ps4UpdateNote>>(
+      mocks.Ps4UpdateNote,
+    );
+    expect(updateNote.note?.version).toBe(APP_VERSION);
+    expect(updateNote.onClose).toEqual(expect.any(Function));
+    expect(ribbonProps().inputBlocked).toBe(true);
+
+    act(() => updateNote.onClose());
+    expect(hasSeenUpdateNote(APP_VERSION)).toBe(true);
+    expect(mocks.Ps4UpdateNote).toHaveBeenCalledTimes(1);
   });
 
   it("efface puis recharge le rapport après un rafraîchissement de jaquette", async () => {

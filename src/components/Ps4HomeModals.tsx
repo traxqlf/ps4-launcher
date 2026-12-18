@@ -10,6 +10,7 @@ import { Ps4LibraryView } from "./Ps4LibraryView";
 import { LaunchOptionsModal } from "./LaunchOptionsModal";
 import { TrophyModal } from "./TrophyModal";
 import { ProfileModal } from "./ProfileModal";
+import { Ps4UpdateNote } from "./Ps4UpdateNote";
 import type { HomeModals } from "../hooks/useHomeModals";
 import type { ThemeQueueState } from "../hooks/useThemeMusic";
 import type { Game, UserProfile } from "../types";
@@ -23,6 +24,9 @@ type HomeModalsView = Pick<
   | "audioOpen"
   | "libraryOpen"
   | "optionsGame"
+  | "updateNoteOpen"
+  | "updateNote"
+  | "closeUpdateNote"
   | "realGamepads"
   | "audioPanelRef"
   | "quickHubRef"
@@ -153,6 +157,14 @@ export function Ps4HomeModals({
           games={ribbonGames}
           onProfileChange={onProfileChange}
           onClose={modals.closeProfile}
+        />
+      ) : null}
+
+      {modals.updateNoteOpen && modals.updateNote ? (
+        <Ps4UpdateNote
+          note={modals.updateNote}
+          getGamepads={modals.realGamepads}
+          onClose={modals.closeUpdateNote}
         />
       ) : null}
     </>
