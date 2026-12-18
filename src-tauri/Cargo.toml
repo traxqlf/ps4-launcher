@@ -1,6 +1,6 @@
 [package]
 name = "pulseps4"
-version = "1.0.2"
+version = "1.0.3"
 description = "PulsePS4 — launcher de jeux PC au style PlayStation 4"
 authors = ["PulsePS4 contributors"]
 license = "MIT"
