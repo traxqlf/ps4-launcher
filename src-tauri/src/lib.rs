@@ -12,6 +12,7 @@ use uuid::Uuid;
 use base64::Engine as _;
 
 mod detect;
+mod ds4;
 mod themes;
 #[cfg(test)]
 mod tests;
@@ -3779,6 +3780,11 @@ fn controller_battery() -> Option<u8> {
     const BATTERY_TYPE_DISCONNECTED: u8 = 0;
     const BATTERY_TYPE_WIRED: u8 = 1;
 
+    // DualShock 4 lue en HID natif : sa batterie n'est pas visible par XInput.
+    if let Some(level) = ds4::battery_level() {
+        return Some(level);
+    }
+
     let (xinput_get_state, xinput_get_battery) = xinput_api()?;
 
     for index in 0..4u32 {
@@ -3907,6 +3913,8 @@ pub fn run() {
             update_profile,
             update_avatar,
             get_controller_battery,
+            ds4::native_gamepad_supported,
+            ds4::native_gamepad_set_active,
             trophies::get_game_trophies,
             sync_game_trophies
         ])

@@ -41,7 +41,7 @@ sysinfo = "0.32"
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.52"
 # Icônes .exe (repli de jaquette) et fenêtre du jeu, uniquement sous Windows.
-winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "processthreadsapi", "handleapi", "winbase", "winnt", "tlhelp32"] }
+winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "processthreadsapi", "handleapi", "winbase", "winnt", "tlhelp32", "setupapi", "hidsdi", "hidpi", "hidclass", "hidusage", "fileapi", "synchapi", "ioapiset", "minwinbase", "errhandlingapi", "winerror"] }
 png = "0.17"
 
 

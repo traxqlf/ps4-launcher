@@ -5,6 +5,7 @@
 import type { GamepadHandlers } from "./types";
 import { isGamepadSuspended, setInputMode } from "./inputState";
 import { heldDirection } from "./keyboard";
+import { readAllGamepads } from "../../utils/nativeGamepad";
 
 const COOLDOWN_MS = 180;
 // Seuil de réveil manette : tout bouton ou stick qui dépasse ces valeurs
@@ -48,16 +49,12 @@ function triggerDown(pad: Gamepad, button: number, axis: number): boolean {
   return (pad.axes[axis] ?? 0) > TRIGGER_THRESHOLD;
 }
 
-// Référence native capturée avant les masquages locaux (panneau d'options) :
-// la détection du mode manette doit continuer à voir la vraie manette.
-const nativeGetGamepads =
-  typeof navigator !== "undefined" && typeof navigator.getGamepads === "function"
-    ? navigator.getGamepads.bind(navigator)
-    : null;
-
 /** Vrai dès qu'un bouton est pressé ou qu'un stick dépasse la zone morte. */
 function gamepadActivity(): boolean {
-  for (const pad of nativeGetGamepads?.() ?? []) {
+  // Lecture native (avant les masquages locaux du panneau d'options) : la
+  // détection du mode manette continue à voir la vraie manette, y compris la
+  // DualShock 4 lue en HID sous Windows.
+  for (const pad of readAllGamepads()) {
     if (!pad?.connected) continue;
     if (
       pad.buttons.some(

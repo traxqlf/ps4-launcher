@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { initNativeGamepad } from "./utils/nativeGamepad";
 
 // Le launcher n'a pas de navigation web : le clic droit reste au jeu.
 document.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -20,6 +21,9 @@ window.addEventListener(
   },
   { capture: true },
 );
+
+// Windows : lit la manette PS4 en HID natif, sans DS4Windows.
+initNativeGamepad();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
