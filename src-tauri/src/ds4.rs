@@ -215,8 +215,8 @@ mod reader {
     use winapi::shared::hidclass::GUID_DEVINTERFACE_HID;
     use winapi::shared::hidpi::{HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS};
     use winapi::shared::hidsdi::{
-        HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidD_GetProductString,
-        HIDD_ATTRIBUTES,
+        HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
+        HidD_GetProductString, HIDD_ATTRIBUTES,
     };
     use winapi::shared::hidusage::{
         HID_USAGE_GENERIC_GAMEPAD, HID_USAGE_GENERIC_JOYSTICK, HID_USAGE_PAGE_GENERIC,
@@ -509,6 +509,7 @@ mod reader {
         /// les autres interfaces HID du contrôleur (audio, micro, etc.).
         gamepad: bool,
         input_report_len: usize,
+        feature_report_len: usize,
     }
 
     fn device_caps(handle: HANDLE) -> Option<DeviceCaps> {
@@ -529,7 +530,27 @@ mod reader {
             Some(DeviceCaps {
                 gamepad,
                 input_report_len: usize::from(caps.InputReportByteLength).max(64),
+                feature_report_len: usize::from(caps.FeatureReportByteLength),
             })
+        }
+    }
+
+    /// Demande le rapport de fonctionnalité 0x02 (calibrage) une fois la
+    /// manette ouverte. En Bluetooth, la DualShock 4 n'envoie que le rapport
+    /// court 0x01, sans batterie, tant que personne ne l'a demandé ; après
+    /// cette lecture elle envoie le rapport complet 0x11 (78 octets), qui
+    /// contient la batterie. En USB, la lecture est sans effet. Un échec est
+    /// ignoré : le rapport court reste lu normalement.
+    fn request_full_reports(handle: HANDLE, feature_report_len: usize) {
+        if feature_report_len < 2 {
+            return;
+        }
+        // Windows attend un tampon de la taille FeatureReportByteLength de la
+        // collection, avec l'identifiant du rapport dans le premier octet.
+        let mut report = vec![0u8; feature_report_len];
+        report[0] = 0x02;
+        unsafe {
+            HidD_GetFeature(handle, report.as_mut_ptr() as LPVOID, report.len() as DWORD);
         }
     }
 
@@ -680,6 +701,7 @@ mod reader {
             if !valid_handle(handle) {
                 continue;
             }
+            request_full_reports(handle, caps.feature_report_len);
             let id = format!(
                 "{name} (STANDARD GAMEPAD Vendor: {SONY_VENDOR_ID:04x} Product: {product_id:04x})"
             );

@@ -21,6 +21,13 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.0.5",
+    highlights: [
+      "DualShock 4 en Bluetooth sous Windows : la batterie s'affiche maintenant dans le launcher, comme en USB.",
+      "Dès l'ouverture de la manette, le launcher demande les rapports complets : boutons, sticks et batterie arrivent ensemble.",
+    ],
+  },
+  {
     version: "1.0.4",
     highlights: [
       "DualShock 4 : la manette est maintenant lue directement sous Windows, sans DS4Windows (USB, Bluetooth et adaptateur sans fil).",
