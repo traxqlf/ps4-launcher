@@ -99,6 +99,7 @@ jobs:
           body: |
             ## PulsePS4 v${{ steps.manifest.outputs.version }}
 
+            - Diagnostic manette en direct (touche F8) : interfaces vues par Windows, erreurs, calibrage, rapports reçus et état du pont natif
             - Son : plus aucun son du launcher en arrière-plan pendant un jeu (musique, thème et bruitages coupés, sourdine native de la WebView2)
             - DualShock 4 : lecture native prioritaire, Bluetooth fiabilisé (connexion, rapports complets, batterie et reconnexion)
             - Lecture de la manette arrêtée pendant les jeux et en arrière-plan (0 % CPU)

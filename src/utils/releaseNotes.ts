@@ -21,6 +21,14 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.0.7",
+    highlights: [
+      "Nouvel écran de diagnostic manette : appuie sur F8 pour voir en direct ce que Windows expose, l'état de la lecture Bluetooth et les rapports reçus.",
+      "En cas de souci, le panneau indique où ça bloque : manette non vue, accès refusé par un autre programme, calibrage refusé ou rapports illisibles.",
+      "Le rapport se copie ou s'enregistre en un clic pour aider au dépannage.",
+    ],
+  },
+  {
     version: "1.0.6",
     highlights: [
       "Le son du launcher est coupé dès le lancement d'un jeu : musique, thème et bruitages restent muets pendant toute la partie, même si tu reviens sur le launcher.",

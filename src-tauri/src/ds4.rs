@@ -35,6 +35,93 @@ pub(crate) fn battery_level() -> Option<u8> {
     reader::battery_level()
 }
 
+/// Interface HID vue par Windows lors du dernier scan (diagnostic).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Ds4InterfaceInfo {
+    pub path: String,
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+    pub product: String,
+    pub usage_page: Option<u16>,
+    pub usage: Option<u16>,
+    pub input_report_len: Option<u16>,
+    pub output_report_len: Option<u16>,
+    pub feature_report_len: Option<u16>,
+    pub bluetooth: bool,
+    pub status: String,
+}
+
+/// Photographie complète de la lecture HID de la DualShock 4 (écran F8).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Ds4Diagnostic {
+    pub supported: bool,
+    pub active: bool,
+    pub running: bool,
+    pub phase: String,
+    pub error: String,
+    pub hid_interfaces: usize,
+    pub scanning: bool,
+    pub candidates: Vec<Ds4InterfaceInfo>,
+    pub device_id: String,
+    pub device_path: String,
+    pub device_bluetooth: bool,
+    pub input_report_len: usize,
+    pub calibration_report: u8,
+    pub calibration_ok: bool,
+    pub calibration_attempts: u8,
+    pub calibration_error: u32,
+    pub reports_total: u64,
+    pub reports_parsed: u64,
+    pub reports_ignored: u64,
+    pub last_report_len: usize,
+    pub last_report_id: u8,
+    pub last_report_hex: String,
+    pub last_report_ok: bool,
+    pub last_report_buttons: Vec<usize>,
+    pub last_report_axes: Vec<f32>,
+    pub last_report_age_ms: Option<u64>,
+    pub emitted_states: u64,
+    pub battery: Option<u8>,
+}
+
+/// Diagnostic en direct de la lecture de la manette (écran F8).
+#[tauri::command]
+pub fn ds4_diagnostic() -> Ds4Diagnostic {
+    diagnostic()
+}
+
+#[cfg(target_os = "windows")]
+fn diagnostic() -> Ds4Diagnostic {
+    reader::diagnostic()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn diagnostic() -> Ds4Diagnostic {
+    Ds4Diagnostic {
+        phase: "non pris en charge sur cet OS".to_string(),
+        ..Ds4Diagnostic::default()
+    }
+}
+
+/// Enregistre le rapport complet préparé par l'interface (diagnostic Rust +
+/// état du pont natif) dans `manette-diagnostic.json`, dossier de données de
+/// l'app, et renvoie le chemin du fichier.
+#[tauri::command]
+pub fn ds4_diagnostic_save(app: tauri::AppHandle, report: String) -> Result<String, String> {
+    use tauri::Manager;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&report).map_err(|cause| cause.to_string())?;
+    let json = serde_json::to_string_pretty(&parsed).map_err(|cause| cause.to_string())?;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|cause| cause.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|cause| cause.to_string())?;
+    let path = dir.join("manette-diagnostic.json");
+    std::fs::write(&path, json).map_err(|cause| cause.to_string())?;
+    Ok(path.display().to_string())
+}
+
 #[cfg(any(target_os = "windows", test))]
 mod protocol {
     use serde::Serialize;
@@ -43,13 +130,9 @@ mod protocol {
     const PAD_BUTTON_COUNT: usize = 18;
     const PAD_AXES_COUNT: usize = 4;
 
-    /// Vrai si le chemin d'interface HID désigne une connexion Bluetooth :
-    /// soit l'énumérateur (BTHENUM / BTHLEDEVICE), soit le service HID
-    /// Bluetooth présent dans le chemin (`\\?\hid#{00001124-...}_vid&...`),
-    /// qui est la forme réelle d'une DualShock 4 appairée en Bluetooth.
-    pub fn is_bluetooth_path(path: &[u16]) -> bool {
-        let text: String = path
-            .iter()
+    /// Chemin HID en texte minuscule (caractères non ASCII remplacés).
+    pub fn path_text(path: &[u16]) -> String {
+        path.iter()
             .map(|&unit| {
                 if unit < 0x80 {
                     (unit as u8).to_ascii_lowercase() as char
@@ -57,11 +140,69 @@ mod protocol {
                     '?'
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Vrai si le chemin d'interface HID désigne une connexion Bluetooth :
+    /// soit l'énumérateur (BTHENUM / BTHLEDEVICE), soit le service HID
+    /// Bluetooth présent dans le chemin (`\\?\hid#{00001124-...}_vid&...`),
+    /// qui est la forme réelle d'une DualShock 4 appairée en Bluetooth.
+    pub fn is_bluetooth_path(path: &[u16]) -> bool {
+        let text = path_text(path);
         text.contains("bthenum")
             || text.contains("bthledevice")
             || text.contains("00001124-0000-1000-8000-00805f9b34fb")
             || text.contains("00001812-0000-1000-8000-00805f9b34fb")
+    }
+
+    /// Identifiants constructeur/produit lus dans un chemin HID Windows :
+    /// `vid_054c&pid_09cc` (USB) ou `vid&0002054c_pid&09cc` (Bluetooth).
+    /// Sert à repérer une interface Sony même quand Windows refuse de
+    /// l'ouvrir (occupée, cachée par un pilote).
+    pub fn vid_pid_in_path(path: &str) -> Option<(u16, u16)> {
+        fn field(text: &str, key: &str) -> Option<u16> {
+            let mut rest = text;
+            while let Some(pos) = rest.find(key) {
+                let after = &rest[pos + key.len()..];
+                if let Some(after) = after
+                    .strip_prefix('_')
+                    .or_else(|| after.strip_prefix('&'))
+                {
+                    let digits: String = after
+                        .chars()
+                        .take_while(|unit| unit.is_ascii_hexdigit())
+                        .take(8)
+                        .collect();
+                    let value = match digits.len() {
+                        8 => u16::from_str_radix(&digits[4..], 16).ok(),
+                        4 => u16::from_str_radix(&digits, 16).ok(),
+                        _ => None,
+                    };
+                    if value.is_some() {
+                        return value;
+                    }
+                }
+                rest = &rest[pos + key.len()..];
+            }
+            None
+        }
+        let text = path.to_ascii_lowercase();
+        Some((field(&text, "vid")?, field(&text, "pid")?))
+    }
+
+    /// Explication courte d'un code d'erreur Windows pour le diagnostic.
+    pub fn describe_win_error(code: u32) -> &'static str {
+        match code {
+            2 | 1168 => "périphérique introuvable",
+            3 => "chemin introuvable",
+            5 => "accès refusé (autre programme ou pilote qui garde la manette)",
+            31 => "échec du pilote (liaison Bluetooth perdue)",
+            32 => "déjà ouverte en exclusif par un autre programme",
+            87 => "paramètre refusé par Windows (taille de rapport)",
+            121 => "délai dépassé (Bluetooth muet)",
+            1167 => "manette déconnectée",
+            _ => "code Windows",
+        }
     }
 
     /// Rapport de fonctionnalité de calibrage de la DualShock 4 : 0x05 en
@@ -233,9 +374,10 @@ mod protocol {
 #[cfg(target_os = "windows")]
 mod reader {
     use super::protocol::{
-        calibration_feature_report, is_bluetooth_path, parse_ds4_battery, parse_ds4_report,
-        states_differ, NativePadState,
+        calibration_feature_report, describe_win_error, is_bluetooth_path, parse_ds4_battery,
+        parse_ds4_report, path_text, states_differ, vid_pid_in_path, NativePadState,
     };
+    use super::{Ds4Diagnostic, Ds4InterfaceInfo};
     use std::mem::size_of;
     use std::ptr;
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -306,6 +448,136 @@ mod reader {
     /// sont plus rouvertes tant que Windows les liste.
     static IGNORED_PATHS: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
 
+    /// État du lecteur pour l'écran de diagnostic (mis à jour par le fil HID).
+    struct DiagState {
+        active: bool,
+        running: bool,
+        phase: &'static str,
+        error: String,
+        hid_interfaces: usize,
+        scanning: bool,
+        candidates: Vec<Ds4InterfaceInfo>,
+        device_id: String,
+        device_path: String,
+        device_bluetooth: bool,
+        input_report_len: usize,
+        calibration_report: u8,
+        calibration_ok: bool,
+        calibration_attempts: u8,
+        calibration_error: u32,
+        reports_total: u64,
+        reports_parsed: u64,
+        reports_ignored: u64,
+        last_report_len: usize,
+        last_report_id: u8,
+        last_report_hex: String,
+        last_report_ok: bool,
+        last_report_buttons: Vec<usize>,
+        last_report_axes: Vec<f32>,
+        last_report_at: Option<Instant>,
+        emitted_states: u64,
+    }
+
+    const DIAG_IDLE: DiagState = DiagState {
+        active: false,
+        running: false,
+        phase: "arrêté",
+        error: String::new(),
+        hid_interfaces: 0,
+        scanning: false,
+        candidates: Vec::new(),
+        device_id: String::new(),
+        device_path: String::new(),
+        device_bluetooth: false,
+        input_report_len: 0,
+        calibration_report: 0,
+        calibration_ok: false,
+        calibration_attempts: 0,
+        calibration_error: 0,
+        reports_total: 0,
+        reports_parsed: 0,
+        reports_ignored: 0,
+        last_report_len: 0,
+        last_report_id: 0,
+        last_report_hex: String::new(),
+        last_report_ok: false,
+        last_report_buttons: Vec::new(),
+        last_report_axes: Vec::new(),
+        last_report_at: None,
+        emitted_states: 0,
+    };
+    static DIAG: Mutex<DiagState> = Mutex::new(DIAG_IDLE);
+
+    fn with_diag<R>(update: impl FnOnce(&mut DiagState) -> R) -> R {
+        match DIAG.lock() {
+            Ok(mut guard) => update(&mut guard),
+            Err(poisoned) => update(&mut poisoned.into_inner()),
+        }
+    }
+
+    fn reset_connection_diag(diag: &mut DiagState) {
+        diag.device_id.clear();
+        diag.device_path.clear();
+        diag.device_bluetooth = false;
+        diag.input_report_len = 0;
+        diag.calibration_report = 0;
+        diag.calibration_ok = false;
+        diag.calibration_attempts = 0;
+        diag.calibration_error = 0;
+        diag.reports_total = 0;
+        diag.reports_parsed = 0;
+        diag.reports_ignored = 0;
+        diag.last_report_len = 0;
+        diag.last_report_id = 0;
+        diag.last_report_hex.clear();
+        diag.last_report_ok = false;
+        diag.last_report_buttons.clear();
+        diag.last_report_axes.clear();
+        diag.last_report_at = None;
+        diag.emitted_states = 0;
+    }
+
+    pub(super) fn diagnostic() -> Ds4Diagnostic {
+        fn build(guard: &mut DiagState) -> Ds4Diagnostic {
+            Ds4Diagnostic {
+                supported: true,
+                active: guard.active,
+                running: guard.running,
+                phase: guard.phase.to_string(),
+                error: guard.error.clone(),
+                hid_interfaces: guard.hid_interfaces,
+                scanning: guard.scanning,
+                candidates: guard.candidates.clone(),
+                device_id: guard.device_id.clone(),
+                device_path: guard.device_path.clone(),
+                device_bluetooth: guard.device_bluetooth,
+                input_report_len: guard.input_report_len,
+                calibration_report: guard.calibration_report,
+                calibration_ok: guard.calibration_ok,
+                calibration_attempts: guard.calibration_attempts,
+                calibration_error: guard.calibration_error,
+                reports_total: guard.reports_total,
+                reports_parsed: guard.reports_parsed,
+                reports_ignored: guard.reports_ignored,
+                last_report_len: guard.last_report_len,
+                last_report_id: guard.last_report_id,
+                last_report_hex: guard.last_report_hex.clone(),
+                last_report_ok: guard.last_report_ok,
+                last_report_buttons: guard.last_report_buttons.clone(),
+                last_report_axes: guard.last_report_axes.clone(),
+                last_report_age_ms: guard
+                    .last_report_at
+                    .map(|at| at.elapsed().as_millis() as u64),
+                emitted_states: guard.emitted_states,
+                battery: battery_level(),
+            }
+        }
+        match DIAG.lock() {
+            Ok(mut guard) => build(&mut guard),
+            Err(poisoned) => build(&mut poisoned.into_inner()),
+        }
+    }
+
     struct Ds4Device {
         handle: HANDLE,
         path: Vec<u16>,
@@ -332,12 +604,22 @@ mod reader {
                 unsafe { CloseHandle(reader.stop_event as HANDLE) };
                 BATTERY.store(BATTERY_UNKNOWN, Ordering::Relaxed);
             }
+            with_diag(|diag| {
+                diag.active = false;
+                diag.running = false;
+                diag.scanning = false;
+                diag.phase = "arrêté";
+            });
             return false;
         }
         if slot
             .as_ref()
             .is_some_and(|reader| !reader.join.is_finished())
         {
+            with_diag(|diag| {
+                diag.active = true;
+                diag.running = true;
+            });
             return true;
         }
         if let Some(finished) = slot.take() {
@@ -346,6 +628,12 @@ mod reader {
         }
         let stop_event = unsafe { CreateEventW(ptr::null_mut(), TRUE, FALSE, ptr::null()) };
         if stop_event.is_null() {
+            with_diag(|diag| {
+                diag.active = true;
+                diag.running = false;
+                diag.phase = "erreur";
+                diag.error = "CreateEvent a échoué au démarrage du lecteur".to_string();
+            });
             return false;
         }
         let stop_event_addr = stop_event as usize;
@@ -359,11 +647,23 @@ mod reader {
                     stop_event: stop_event_addr,
                     join,
                 });
+                with_diag(|diag| {
+                    diag.active = true;
+                    diag.running = true;
+                    diag.phase = "recherche";
+                    diag.error.clear();
+                });
                 true
             }
             Err(cause) => {
                 eprintln!("[manette] fil de lecture DS4 impossible: {cause}");
                 unsafe { CloseHandle(stop_event) };
+                with_diag(|diag| {
+                    diag.active = true;
+                    diag.running = false;
+                    diag.phase = "erreur";
+                    diag.error = format!("fil de lecture impossible : {cause}");
+                });
                 false
             }
         }
@@ -385,8 +685,17 @@ mod reader {
 
     fn reader_loop(app: AppHandle, stop_event: usize) {
         let stop = stop_event as HANDLE;
+        with_diag(|diag| {
+            diag.running = true;
+            diag.phase = "recherche";
+            reset_connection_diag(diag);
+        });
         loop {
             if stop_requested(stop) {
+                with_diag(|diag| {
+                    diag.running = false;
+                    diag.phase = "arrêté";
+                });
                 return;
             }
             match find_ds4() {
@@ -397,12 +706,25 @@ mod reader {
                     // À l'arrêt (veille du launcher), le frontend a déjà
                     // oublié la manette : aucun envoi, le fil sort aussitôt.
                     if stopped {
+                        with_diag(|diag| {
+                            diag.running = false;
+                            diag.phase = "arrêté";
+                        });
                         return;
                     }
                     emit(&app, &NativePadState::disconnected());
+                    with_diag(|diag| {
+                        reset_connection_diag(diag);
+                        diag.phase = "recherche";
+                    });
                     wait_stop(stop, RECONNECT_DELAY_MS);
                 }
-                None => wait_stop(stop, SCAN_INTERVAL_MS),
+                None => {
+                    with_diag(|diag| {
+                        diag.phase = "recherche";
+                    });
+                    wait_stop(stop, SCAN_INTERVAL_MS);
+                }
             }
         }
     }
@@ -510,7 +832,13 @@ mod reader {
                 }
                 // Échec immédiat de ReadFile (hors attente) : la manette n'est
                 // plus joignable. Le scan suivant la retrouvera si elle revient.
-                Err(_) => {
+                Err(code) => {
+                    with_diag(|diag| {
+                        diag.error = format!(
+                            "ReadFile a échoué : code {code} ({})",
+                            describe_win_error(code)
+                        );
+                    });
                     return if stop_requested(stop) {
                         ReadStep::Stopped
                     } else {
@@ -551,6 +879,12 @@ mod reader {
                 // Erreur de lecture (manette partie, pile Bluetooth, etc.).
                 // La lecture n'a pas été annulée par nous : c'est une vraie
                 // perte de la manette.
+                with_diag(|diag| {
+                    diag.error = format!(
+                        "lecture interrompue : code {error} ({})",
+                        describe_win_error(error)
+                    );
+                });
                 return if stop_requested(stop) {
                     ReadStep::Stopped
                 } else {
@@ -559,6 +893,9 @@ mod reader {
             }
             *pending = false;
             if bytes == 0 {
+                with_diag(|diag| {
+                    diag.error = "lecture vide : la manette s'est déconnectée".to_string();
+                });
                 return if stop_requested(stop) {
                     ReadStep::Stopped
                 } else {
@@ -599,6 +936,13 @@ mod reader {
 
         // WAIT_FAILED ou valeur inattendue : ne pas laisser une lecture
         // orpheline derrière soi.
+        let code = unsafe { GetLastError() };
+        with_diag(|diag| {
+            diag.error = format!(
+                "attente HID échouée : code {code} ({})",
+                describe_win_error(code)
+            );
+        });
         cancel_pending(device.handle, overlapped);
         *pending = false;
         if stop_requested(stop) {
@@ -616,6 +960,9 @@ mod reader {
     fn read_reports(app: &AppHandle, stop: HANDLE, device: &Ds4Device) -> bool {
         let read_event = unsafe { CreateEventW(ptr::null_mut(), TRUE, FALSE, ptr::null()) };
         if read_event.is_null() {
+            with_diag(|diag| {
+                diag.error = "CreateEvent a échoué pour la lecture".to_string();
+            });
             return false;
         }
         let mut buffer = vec![0u8; device.report_len.max(64)];
@@ -655,10 +1002,42 @@ mod reader {
                     if length == 0 {
                         continue;
                     }
-                    if let Some(level) = parse_ds4_battery(&buffer[..length]) {
+                    let report = &buffer[..length];
+                    if let Some(level) = parse_ds4_battery(report) {
                         BATTERY.store(level, Ordering::Relaxed);
                     }
-                    let Some(reading) = parse_ds4_report(&buffer[..length], device.adapter) else {
+                    let reading = parse_ds4_report(report, device.adapter);
+                    let mut hex = String::new();
+                    for byte in &report[..length.min(12)] {
+                        if !hex.is_empty() {
+                            hex.push(' ');
+                        }
+                        hex.push_str(&format!("{byte:02x}"));
+                    }
+                    with_diag(|diag| {
+                        diag.reports_total += 1;
+                        diag.last_report_len = bytes;
+                        diag.last_report_id = report[0];
+                        diag.last_report_hex = hex;
+                        diag.last_report_ok = reading.is_some();
+                        diag.last_report_at = Some(Instant::now());
+                        if let Some(reading) = &reading {
+                            diag.reports_parsed += 1;
+                            diag.last_report_buttons = reading
+                                .buttons
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, value)| **value > 0.5)
+                                .map(|(index, _)| index)
+                                .collect();
+                            diag.last_report_axes = reading.axes.clone();
+                        } else {
+                            diag.reports_ignored += 1;
+                            diag.last_report_buttons.clear();
+                            diag.last_report_axes.clear();
+                        }
+                    });
+                    let Some(reading) = reading else {
                         continue;
                     };
                     let state = NativePadState::from_reading(device.id.clone(), reading);
@@ -667,6 +1046,7 @@ mod reader {
                         .is_none_or(|previous| states_differ(previous, &state));
                     if changed && last_emit.elapsed() >= EMIT_EVERY {
                         emit(app, &state);
+                        with_diag(|diag| diag.emitted_states += 1);
                         last_sent = Some(state);
                         last_emit = Instant::now();
                     }
@@ -708,7 +1088,11 @@ mod reader {
         /// Collection « Game Pad » (ou « Joystick ») de la manette : écarte
         /// les autres interfaces HID du contrôleur (audio, micro, etc.).
         gamepad: bool,
+        usage_page: u16,
+        usage: u16,
         input_report_len: usize,
+        output_report_len: u16,
+        feature_report_len: u16,
     }
 
     fn device_caps(handle: HANDLE) -> Option<DeviceCaps> {
@@ -728,9 +1112,21 @@ mod reader {
                     || caps.Usage == HID_USAGE_GENERIC_JOYSTICK);
             Some(DeviceCaps {
                 gamepad,
-                input_report_len: usize::from(caps.InputReportByteLength).max(64),
+                usage_page: caps.UsagePage,
+                usage: caps.Usage,
+                input_report_len: usize::from(caps.InputReportByteLength),
+                output_report_len: caps.OutputReportByteLength,
+                feature_report_len: caps.FeatureReportByteLength,
             })
         }
+    }
+
+    /// Résultat de la demande de rapport de calibrage (visible au diagnostic).
+    struct CalibrationOutcome {
+        id: u8,
+        attempts: u8,
+        ok: bool,
+        error: u32,
     }
 
     /// Demande le rapport de fonctionnalité de calibrage une fois la manette
@@ -740,11 +1136,12 @@ mod reader {
     /// envoie le rapport complet 0x11 (78 octets), qui contient la batterie.
     /// En USB, la lecture est sans effet. Un échec est ignoré : le rapport
     /// court reste lu normalement.
-    fn request_full_reports(handle: HANDLE, bluetooth: bool) {
+    fn request_full_reports(handle: HANDLE, bluetooth: bool) -> CalibrationOutcome {
         let (id, len) = calibration_feature_report(bluetooth);
         // En Bluetooth, la manette peut refuser la première lecture (radio
         // occupée) : quelques essais, comme DS4Windows, avant d'abandonner.
-        let attempts = if bluetooth { 5 } else { 1 };
+        let attempts: u8 = if bluetooth { 5 } else { 1 };
+        let mut error: u32 = 0;
         for attempt in 1..=attempts {
             let mut report = vec![0u8; len];
             report[0] = id;
@@ -752,8 +1149,14 @@ mod reader {
                 HidD_GetFeature(handle, report.as_mut_ptr() as LPVOID, report.len() as DWORD)
             } != 0;
             if ok {
-                return;
+                return CalibrationOutcome {
+                    id,
+                    attempts: attempt,
+                    ok: true,
+                    error: 0,
+                };
             }
+            error = unsafe { GetLastError() };
             if attempt < attempts {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -761,6 +1164,12 @@ mod reader {
         eprintln!(
             "[manette] rapport de calibrage 0x{id:02x} refusé : lecture en mode rapport court"
         );
+        CalibrationOutcome {
+            id,
+            attempts,
+            ok: false,
+            error,
+        }
     }
 
     fn product_name(handle: HANDLE) -> String {
@@ -855,8 +1264,23 @@ mod reader {
         paths
     }
 
+    fn path_string(path: &[u16]) -> String {
+        String::from_utf16_lossy(path)
+            .trim_end_matches('\0')
+            .to_string()
+    }
+
     fn find_ds4() -> Option<Ds4Device> {
         let paths = hid_interface_paths();
+        let total = paths.len();
+        let mut candidates: Vec<Ds4InterfaceInfo> = Vec::new();
+        with_diag(|diag| {
+            diag.hid_interfaces = total;
+            // Le scan est marqué en cours sans effacer la liste précédente :
+            // un calibrage Bluetooth lent ne fait jamais clignoter un écran
+            // vide ni le message « aucune interface Sony ».
+            diag.scanning = true;
+        });
         let mut ignored = match IGNORED_PATHS.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -865,12 +1289,33 @@ mod reader {
         // périphérique réapparaît au même chemin.
         ignored.retain(|path| paths.iter().any(|candidate| candidate == path));
         for path in paths {
+            let text = path_text(&path);
+            let path_vid_pid = vid_pid_in_path(&text);
+            let sony_path = path_vid_pid.is_some_and(|(vid, _)| vid == SONY_VENDOR_ID);
+            let base_info = || Ds4InterfaceInfo {
+                path: path_string(&path),
+                vid: path_vid_pid.map(|(vid, _)| vid),
+                pid: path_vid_pid.map(|(_, pid)| pid),
+                bluetooth: is_bluetooth_path(&path),
+                ..Ds4InterfaceInfo::default()
+            };
             if ignored.iter().any(|known| known == &path) {
                 continue;
             }
             let query = open_device(&path, GENERIC_READ, 0);
             if !valid_handle(query) {
-                // Occupée ou pas encore prête : nouvel essai au prochain scan.
+                let code = unsafe { GetLastError() };
+                if sony_path {
+                    // Interface Sony repérée par son chemin mais impossible à
+                    // ouvrir : cachée (HidHide), tenue par un autre programme
+                    // ou pas encore prête. Visible dans le diagnostic.
+                    let mut info = base_info();
+                    info.status = format!(
+                        "ouverture impossible : code {code} ({})",
+                        describe_win_error(code)
+                    );
+                    candidates.push(info);
+                }
                 continue;
             }
             let mut attributes: HIDD_ATTRIBUTES = unsafe { std::mem::zeroed() };
@@ -878,26 +1323,59 @@ mod reader {
             let attributes_ok = unsafe { HidD_GetAttributes(query, &mut attributes) } != 0;
             if !attributes_ok {
                 unsafe { CloseHandle(query) };
+                if sony_path {
+                    let mut info = base_info();
+                    info.status = "attributs HID illisibles".to_string();
+                    candidates.push(info);
+                }
                 continue;
             }
             let is_sony_ds4 = attributes.VendorID == SONY_VENDOR_ID
                 && DS4_PRODUCT_IDS.contains(&attributes.ProductID);
             if !is_sony_ds4 {
-                unsafe { CloseHandle(query) };
-                ignored.push(path);
+                if attributes.VendorID == SONY_VENDOR_ID {
+                    // Autre produit Sony (DualSense, accessoire) : listé pour
+                    // le diagnostic, sans être lu. Le nom se lit avant de
+                    // fermer la poignée.
+                    let mut info = base_info();
+                    info.product = product_name(query);
+                    unsafe { CloseHandle(query) };
+                    info.status =
+                        "produit Sony hors DualShock 4 (PID non pris en charge)".to_string();
+                    candidates.push(info);
+                } else {
+                    unsafe { CloseHandle(query) };
+                    ignored.push(path);
+                }
                 continue;
             }
             let Some(caps) = device_caps(query) else {
                 unsafe { CloseHandle(query) };
+                let mut info = base_info();
+                info.status = "description HID illisible".to_string();
+                candidates.push(info);
                 continue;
             };
+            let mut info = base_info();
+            info.vid = Some(attributes.VendorID);
+            info.pid = Some(attributes.ProductID);
+            info.product = product_name(query);
+            info.usage_page = Some(caps.usage_page);
+            info.usage = Some(caps.usage);
+            info.input_report_len = Some(caps.input_report_len.min(usize::from(u16::MAX)) as u16);
+            info.output_report_len = Some(caps.output_report_len);
+            info.feature_report_len = Some(caps.feature_report_len);
             if !caps.gamepad {
-                // Autre collection HID de la manette : inutile de la rouvrir.
+                // Autre collection HID de la manette (audio, micro, pavé) :
+                // listée pour le diagnostic, jamais lue.
                 unsafe { CloseHandle(query) };
-                ignored.push(path);
+                info.status = format!(
+                    "collection ignorée (usage page 0x{:02x} / usage 0x{:02x})",
+                    caps.usage_page, caps.usage
+                );
+                candidates.push(info);
                 continue;
             }
-            let name = product_name(query);
             let product_id = attributes.ProductID;
             unsafe { CloseHandle(query) };
 
@@ -906,20 +1384,63 @@ mod reader {
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_FLAG_OVERLAPPED,
             );
+            let mut open_error: u32 = 0;
+            let mut fallback_error: u32 = 0;
             if !valid_handle(handle) {
+                open_error = unsafe { GetLastError() };
                 handle = open_device(&path, GENERIC_READ, FILE_FLAG_OVERLAPPED);
+                if !valid_handle(handle) {
+                    fallback_error = unsafe { GetLastError() };
+                }
             }
             if !valid_handle(handle) {
+                info.status = format!(
+                    "ouverture en lecture impossible : code {open_error} ({}), code {fallback_error} ({})",
+                    describe_win_error(open_error),
+                    describe_win_error(fallback_error)
+                );
+                candidates.push(info);
                 continue;
             }
             // 64 rapports d'entrée en attente : la manette Bluetooth peut en
             // envoyer plusieurs d'affilée sans en perdre.
             unsafe { HidD_SetNumInputBuffers(handle, 64) };
             let bluetooth = is_bluetooth_path(&path);
-            request_full_reports(handle, bluetooth);
             let id = format!(
-                "{name} (STANDARD GAMEPAD Vendor: {SONY_VENDOR_ID:04x} Product: {product_id:04x})"
+                "{} (STANDARD GAMEPAD Vendor: {SONY_VENDOR_ID:04x} Product: {product_id:04x})",
+                info.product
             );
+            let device_path = info.path.clone();
+            // Publie l'interface avant le calibrage : si la lecture du rapport
+            // de fonctionnalité Bluetooth traîne, le diagnostic montre la
+            // manette et l'étape en cours au lieu d'un écran vide.
+            info.status = "calibrage en cours…".to_string();
+            candidates.push(info);
+            with_diag(|diag| {
+                diag.candidates = candidates.clone();
+                diag.scanning = false;
+                diag.error.clear();
+                reset_connection_diag(diag);
+                diag.device_id = id.clone();
+                diag.device_path = device_path;
+                diag.device_bluetooth = bluetooth;
+                diag.input_report_len = caps.input_report_len;
+                diag.phase = "lecture";
+            });
+            let calibration = request_full_reports(handle, bluetooth);
+            with_diag(|diag| {
+                diag.calibration_report = calibration.id;
+                diag.calibration_ok = calibration.ok;
+                diag.calibration_attempts = calibration.attempts;
+                diag.calibration_error = calibration.error;
+                if let Some(entry) = diag.candidates.last_mut() {
+                    entry.status = if calibration.ok {
+                        "sélectionnée pour la lecture".to_string()
+                    } else {
+                        "sélectionnée (calibrage refusé, rapport court)".to_string()
+                    };
+                }
+            });
             return Some(Ds4Device {
                 handle,
                 path,
@@ -929,6 +1450,11 @@ mod reader {
                 report_len: caps.input_report_len,
             });
         }
+        with_diag(|diag| {
+            diag.candidates = candidates;
+            diag.scanning = false;
+            diag.phase = "recherche";
+        });
         None
     }
 }
@@ -936,8 +1462,8 @@ mod reader {
 #[cfg(test)]
 mod tests {
     use super::protocol::{
-        calibration_feature_report, is_bluetooth_path, parse_ds4_battery, parse_ds4_report,
-        states_differ, NativePadState,
+        calibration_feature_report, describe_win_error, is_bluetooth_path, parse_ds4_battery,
+        parse_ds4_report, path_text, states_differ, vid_pid_in_path, NativePadState,
     };
 
     #[test]
@@ -960,6 +1486,30 @@ mod tests {
         // 0x05 en Bluetooth, 0x02 en USB, tampon de 41 octets dans les deux cas.
         assert_eq!(calibration_feature_report(true), (0x05, 41));
         assert_eq!(calibration_feature_report(false), (0x02, 41));
+    }
+
+    #[test]
+    fn interface_paths_expose_vendor_product_and_bluetooth() {
+        let usb = r"\\?\hid#vid_054c&pid_09cc&mi_03#7&2b3c4d5e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(vid_pid_in_path(usb), Some((0x054c, 0x09cc)));
+        // Chemin réel d'une DualShock 4 Bluetooth : VID sur 8 chiffres
+        // (0002 signale la source Bluetooth), sans l'étiquette « col01 ».
+        let bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#8&12e42c53&4&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert_eq!(vid_pid_in_path(bt), Some((0x054c, 0x09cc)));
+        assert_eq!(
+            vid_pid_in_path(r"\\?\hid#bthledevice#{1812}#7&2b3c4d5e&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}"),
+            None
+        );
+        let wide: Vec<u16> = r"\\?\HID#VID_054C&PID_09CC#X".encode_utf16().collect();
+        assert_eq!(path_text(&wide), r"\\?\hid#vid_054c&pid_09cc#x");
+    }
+
+    #[test]
+    fn windows_error_codes_are_explained() {
+        assert!(describe_win_error(5).contains("accès refusé"));
+        assert!(describe_win_error(32).contains("exclusif"));
+        assert!(describe_win_error(1167).contains("déconnectée"));
+        assert!(!describe_win_error(4321).is_empty());
     }
 
     /// Rapport DS4 : USB 0x01 (64 octets) ou Bluetooth complet 0x11 (78),

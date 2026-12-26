@@ -18,6 +18,24 @@ export interface NativePadState {
   axes: number[];
 }
 
+/** État du pont natif vu par l'interface (écran de diagnostic F8). */
+export interface NativeBridgeDiagnostics {
+  initialized: boolean;
+  supported: boolean | null;
+  bridgeInstalled: boolean;
+  listening: boolean;
+  eventsReceived: number;
+  lastEventAt: number | null;
+  activeRequested: boolean | null;
+  activeSent: boolean | null;
+  activeError: string | null;
+  initError: string | null;
+  nativeConnected: boolean;
+  suspended: boolean;
+  browserPads: { id: string; connected: boolean }[];
+  exportedPads: { id: string; connected: boolean }[];
+}
+
 const NATIVE_EVENT = "native-gamepad";
 // DualShock 4 exposée par la WebView : écartée quand la lecture native est
 // active, car WebView2 peut en exposer une copie figée ou peu fiable. Les
@@ -41,6 +59,15 @@ let nativePad: (Gamepad & { index: number }) | null = null;
 let baseGetGamepads: (() => (Gamepad | null)[]) | null = currentGetGamepads();
 let bridgeInstalled = false;
 let initialized = false;
+// Diagnostic en direct : ce que le pont natif a réellement reçu et envoyé.
+let supportedDiag: boolean | null = null;
+let listeningDiag = false;
+let eventsReceived = 0;
+let lastEventAt: number | null = null;
+let activeRequested: boolean | null = null;
+let activeSent: boolean | null = null;
+let activeError: string | null = null;
+let initError: string | null = null;
 // Dernière manette annoncée par une notification de connexion : évite de
 // rejouer « Manette connectée » à chaque retour au premier plan.
 let announcedPadId: string | null = null;
@@ -141,6 +168,30 @@ export function clearNativePad(): void {
   nativePad = null;
 }
 
+/** Photographie du pont natif pour l'écran de diagnostic. */
+export function getNativeGamepadDiagnostics(): NativeBridgeDiagnostics {
+  const connectedPads = (pads: (Gamepad | null)[]) =>
+    pads
+      .filter((pad): pad is Gamepad => Boolean(pad?.connected))
+      .map((pad) => ({ id: pad.id, connected: true }));
+  return {
+    initialized,
+    supported: supportedDiag,
+    bridgeInstalled,
+    listening: listeningDiag,
+    eventsReceived,
+    lastEventAt,
+    activeRequested,
+    activeSent,
+    activeError,
+    initError,
+    nativeConnected: Boolean(nativeState?.connected),
+    suspended: isGamepadSuspended(),
+    browserPads: connectedPads(readBrowserGamepads()),
+    exportedPads: connectedPads(readAllGamepads()),
+  };
+}
+
 /** Manettes de la WebView + manette PS4 lue en HID natif (prioritaire). */
 export function readAllGamepads(): (Gamepad | null)[] {
   const browserPads = Array.from(readBrowserGamepads());
@@ -184,6 +235,7 @@ function setNativeActive(active: boolean): void {
   // et seule la dernière demande en attente part. Le lecteur ne peut donc
   // jamais rester arrêté alors que le launcher est actif.
   pendingActive = active;
+  activeRequested = active;
   activeQueue = activeQueue
     .catch(() => {})
     .then(() => {
@@ -191,8 +243,12 @@ function setNativeActive(active: boolean): void {
       const next = pendingActive;
       pendingActive = null;
       return invoke<boolean>("native_gamepad_set_active", { active: next })
-        .then(() => undefined)
+        .then(() => {
+          activeSent = next;
+          activeError = null;
+        })
         .catch((cause) => {
+          activeError = String(cause);
           console.warn("[manette] lecture HID native indisponible:", cause);
         });
     });
@@ -207,10 +263,14 @@ export function initNativeGamepad(): void {
   initialized = true;
   void invoke<boolean>("native_gamepad_supported")
     .then((supported) => {
+      supportedDiag = supported;
       if (!supported || !installNativeGamepadBridge()) return;
       return listen<NativePadState>(NATIVE_EVENT, (event) => {
+        eventsReceived += 1;
+        lastEventAt = Date.now();
         applyNativePadState(event.payload);
       }).then(() => {
+        listeningDiag = true;
         subscribeGamepadSuspension((suspended) => {
           if (suspended) clearNativePad();
           setNativeActive(!suspended);
@@ -219,6 +279,7 @@ export function initNativeGamepad(): void {
       });
     })
     .catch((cause) => {
+      initError = String(cause);
       console.warn("[manette] pont HID natif indisponible:", cause);
     });
 }

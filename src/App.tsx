@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AddGameModal } from "./components/AddGameModal";
 import { BootScreen } from "./components/BootScreen";
+import { GamepadDiagnostics } from "./components/GamepadDiagnostics";
 import { Ps4Home } from "./components/Ps4Home";
 import { Ps4Notification, notify } from "./components/Ps4Notification";
 import { useAudioGate } from "./hooks/useAudioGate";
@@ -376,6 +377,7 @@ function App() {
   return (
     <>
       <Ps4Notification />
+      <GamepadDiagnostics />
       <AddGameModal
         isOpen={addOpen}
         busy={busy}

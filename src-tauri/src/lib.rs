@@ -3967,6 +3967,8 @@ pub fn run() {
             get_controller_battery,
             ds4::native_gamepad_supported,
             ds4::native_gamepad_set_active,
+            ds4::ds4_diagnostic,
+            ds4::ds4_diagnostic_save,
             trophies::get_game_trophies,
             sync_game_trophies
         ])
