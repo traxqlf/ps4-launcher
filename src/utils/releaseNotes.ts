@@ -7,7 +7,7 @@
 import packageJson from "../../package.json";
 
 export interface ReleaseNote {
-  /** Version concernée, au format de package.json (ex. « 1.0.3 »). */
+  /** Version concernée, au format de package.json (ex. « 1.0.4 »). */
   version: string;
   /** Points clés présentés dans la note de mise à jour. */
   highlights: string[];
@@ -20,6 +20,14 @@ export const APP_VERSION: string = packageJson.version;
 export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
+  {
+    version: "1.0.4",
+    highlights: [
+      "DualShock 4 : la manette est maintenant lue directement sous Windows, sans DS4Windows (USB, Bluetooth et adaptateur sans fil).",
+      "Le niveau de batterie de la DualShock 4 s'affiche dans le launcher.",
+      "La lecture de la manette s'arrête quand un jeu est lancé ou quand le launcher est en arrière-plan.",
+    ],
+  },
   {
     version: "1.0.3",
     highlights: [

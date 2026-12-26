@@ -99,11 +99,9 @@ jobs:
           body: |
             ## PulsePS4 v${{ steps.manifest.outputs.version }}
 
-            - Note de mise à jour affichée au lancement après chaque nouvelle version
-            - Écran Trophées : cadre blanc corrigé pendant le chargement et dernière ligne complète
-            - Accueil réorganisé en composants plus légers, pour une navigation plus stable
-            - Contrôles automatiques renforcés avant publication : lint, tests frontend et tests Rust
-            - Licence MIT et mentions légales ajoutées au projet
+            - DualShock 4 : la manette est lue directement sous Windows, sans DS4Windows (USB, Bluetooth et adaptateur sans fil)
+            - Batterie de la DualShock 4 affichée dans le launcher
+            - Lecture de la manette arrêtée pendant les jeux et en arrière-plan (0 % CPU)
           make_latest: true
           fail_on_unmatched_files: true
           files: |
