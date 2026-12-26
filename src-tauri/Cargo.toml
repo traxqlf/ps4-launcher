@@ -1,6 +1,6 @@
 [package]
 name = "pulseps4"
-version = "1.0.5"
+version = "1.0.6"
 description = "PulsePS4 — launcher de jeux PC au style PlayStation 4"
 authors = ["PulsePS4 contributors"]
 license = "MIT"
@@ -43,6 +43,9 @@ winreg = "0.52"
 # Icônes .exe (repli de jaquette) et fenêtre du jeu, uniquement sous Windows.
 winapi = { version = "0.3", features = ["winuser", "wingdi", "dwmapi", "processthreadsapi", "handleapi", "winbase", "winnt", "tlhelp32", "setupapi", "hidsdi", "hidpi", "hidclass", "hidusage", "fileapi", "synchapi", "ioapiset", "minwinbase", "errhandlingapi", "winerror"] }
 png = "0.17"
+# Sourdine native de la WebView2 pendant une session de jeu.
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

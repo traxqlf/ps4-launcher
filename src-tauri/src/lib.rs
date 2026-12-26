@@ -2617,6 +2617,51 @@ fn reveal_launcher_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Coupe (ou rétablit) le son de la WebView2 elle-même pendant une session de
+/// jeu. Le verrou audio du front coupe déjà tout, mais la WebView2 sous
+/// Windows peut continuer à jouer un média ou un son Web Audio en arrière-plan
+/// malgré la minimisation : la sourdine native garantit le silence. L'état
+/// désiré est relu au moment de l'application, donc le dernier appel gagne
+/// toujours, même si deux bascules se croisent.
+#[cfg(target_os = "windows")]
+fn set_launcher_audio_muted(app: &tauri::AppHandle, muted: bool) {
+    use std::sync::atomic::AtomicBool;
+    static WEBVIEW_MUTED: AtomicBool = AtomicBool::new(false);
+    WEBVIEW_MUTED.store(muted, Ordering::SeqCst);
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pulseps4-webview-mute".to_string())
+        .spawn(move || {
+            let Some(window) = app.get_webview_window("main") else {
+                return;
+            };
+            let result = window.with_webview(move |webview| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+                use windows_core::Interface;
+                let muted = WEBVIEW_MUTED.load(Ordering::SeqCst);
+                let controller = webview.controller();
+                let applied = unsafe {
+                    controller
+                        .CoreWebView2()
+                        .and_then(|core| core.cast::<ICoreWebView2_8>())
+                        .and_then(|core| core.SetIsMuted(muted))
+                };
+                if let Err(error) = applied {
+                    eprintln!("[audio] sourdine de la WebView2 indisponible: {error}");
+                }
+            });
+            if let Err(error) = result {
+                eprintln!("[audio] accès à la WebView2 pour la sourdine impossible: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("[audio] fil de sourdine WebView2 impossible: {error}");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_launcher_audio_muted(_app: &tauri::AppHandle, _muted: bool) {}
+
 /// Rend la main au launcher : durée créditée et sauvegardée, fenêtre restaurée
 /// au premier plan, plein écran réimposé, puis événements pour le front.
 /// Crédite une session au jeu `game_id` : durée cumulée sans débordement et
@@ -2688,6 +2733,9 @@ fn finish_game_session(
 
     if !quitting {
         reveal_launcher_window(app);
+        // Le jeu est terminé : la WebView2 redevient audible avant que le
+        // lancement ne rouvre le verrou audio côté front.
+        set_launcher_audio_muted(app, false);
 
         let crashed = session_crashed(elapsed, exit_code);
         if crashed {
@@ -2755,6 +2803,9 @@ fn run_game_session(
 
     let mut child = spawn_game(&plan, &title)?;
     let initial_pid = child.id();
+    // Le jeu tourne : la WebView2 est muette côté natif pendant toute la
+    // session, même si un son échappe au verrou audio du front.
+    set_launcher_audio_muted(&app, true);
 
     // Le processus tourne : la session devient visible de `quit_app`.
     let session = register_active_session(&game_id, started);
@@ -3243,6 +3294,7 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
         let session_app = app.clone();
         let session_id = id;
         let session = register_active_session(&session_id, started);
+        set_launcher_audio_muted(&app, true);
         std::thread::spawn(move || {
             let _ = session_app.emit(
                 "game-window-ready",

@@ -111,7 +111,7 @@ describe("nativeGamepad", () => {
     expect(pad.axes).toEqual([0.5, -0.25, 0, 0]);
   });
 
-  it("n'ajoute pas de doublon si la WebView voit déjà la DualShock 4", async () => {
+  it("fait primer la DualShock 4 native sur la copie Sony de la WebView", async () => {
     const mod = await freshModule();
     const webviewSony = {
       id: PAD_ID,
@@ -122,7 +122,11 @@ describe("nativeGamepad", () => {
     } as unknown as Gamepad;
     browserPads = [webviewSony];
     mod.applyNativePadState(nativeState());
-    expect(mod.readAllGamepads()).toEqual([webviewSony]);
+    const pads = mod.readAllGamepads();
+    expect(pads).toHaveLength(1);
+    expect(pads[0]).not.toBe(webviewSony);
+    expect(pads[0]?.id).toBe(PAD_ID);
+    expect(pads[0]?.buttons[0]?.pressed).toBe(true);
 
     const xbox = {
       id: "Xbox 360 Controller (XInput STANDARD GAMEPAD Vendor: 045e Product: 028e)",
@@ -131,10 +135,20 @@ describe("nativeGamepad", () => {
       buttons: [],
       axes: [],
     } as unknown as Gamepad;
-    browserPads = [xbox];
-    const pads = mod.readAllGamepads();
-    expect(pads).toHaveLength(2);
-    expect(pads[1]?.id).toBe(PAD_ID);
+    const dualsense = {
+      id: "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)",
+      connected: true,
+      mapping: "standard",
+      buttons: [],
+      axes: [],
+    } as unknown as Gamepad;
+    browserPads = [webviewSony, dualsense, xbox];
+    const mixed = mod.readAllGamepads();
+    expect(mixed).toHaveLength(3);
+    expect(mixed[0]).toBe(dualsense);
+    expect(mixed[1]).toBe(xbox);
+    expect(mixed[2]?.id).toBe(PAD_ID);
+    expect(mixed[2]?.buttons[0]?.pressed).toBe(true);
   });
 
   it("remplace navigator.getGamepads sans gêner les masquages locaux", async () => {
@@ -192,7 +206,7 @@ describe("nativeGamepad", () => {
     }
   });
 
-  it("n'annonce pas la manette si la WebView l'expose déjà", async () => {
+  it("annonce la manette native quand la WebView ne l'expose pas, sans doublon sinon", async () => {
     installFakeGamepadEvent();
     const connected = vi.fn();
     const disconnected = vi.fn();
@@ -209,9 +223,13 @@ describe("nativeGamepad", () => {
       browserPads = [webviewSony];
       const mod = await freshModule();
       mod.applyNativePadState(nativeState());
+      // La WebView expose déjà la DS4 : sa notification Chromium suffit,
+      // mais la lecture native reste prioritaire pour l'état de la manette.
       expect(connected).not.toHaveBeenCalled();
-      expect(mod.readAllGamepads()).toEqual([webviewSony]);
-
+      const pads = mod.readAllGamepads();
+      expect(pads).toHaveLength(1);
+      expect(pads[0]).not.toBe(webviewSony);
+      expect(pads[0]?.buttons[0]?.pressed).toBe(true);
       mod.applyNativePadState({
         connected: false,
         id: "",
@@ -219,6 +237,21 @@ describe("nativeGamepad", () => {
         axes: [],
       });
       expect(disconnected).not.toHaveBeenCalled();
+      expect(mod.readAllGamepads()).toEqual([webviewSony]);
+
+      // La WebView n'expose pas la manette : le pont natif l'annonce.
+      browserPads = [];
+      mod.applyNativePadState(nativeState());
+      expect(connected).toHaveBeenCalledTimes(1);
+      expect(mod.readAllGamepads()).toHaveLength(1);
+      mod.applyNativePadState({
+        connected: false,
+        id: "",
+        buttons: [],
+        axes: [],
+      });
+      expect(disconnected).toHaveBeenCalledTimes(1);
+      expect(mod.readAllGamepads()).toEqual([]);
     } finally {
       window.removeEventListener("gamepadconnected", connected);
       window.removeEventListener("gamepaddisconnected", disconnected);
@@ -259,16 +292,20 @@ describe("nativeGamepad", () => {
 
     mocks.invoke.mockClear();
     inputState.setGamepadWindowFocused(false);
-    expect(mocks.invoke).toHaveBeenCalledWith("native_gamepad_set_active", {
-      active: false,
-    });
     expect(navigator.getGamepads()).toHaveLength(0);
     expect(mod.readAllGamepads()).toHaveLength(0);
+    await vi.waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith("native_gamepad_set_active", {
+        active: false,
+      }),
+    );
 
     inputState.setGamepadWindowFocused(true);
-    expect(mocks.invoke).toHaveBeenCalledWith("native_gamepad_set_active", {
-      active: true,
-    });
+    await vi.waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith("native_gamepad_set_active", {
+        active: true,
+      }),
+    );
     inputState.setGamepadSuspended(false);
   });
 

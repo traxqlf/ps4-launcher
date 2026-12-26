@@ -12,9 +12,10 @@ pub fn native_gamepad_supported() -> bool {
 }
 
 /// Active ou arrête la lecture HID native (appelé quand le launcher passe en
-/// veille ou revient au premier plan).
+/// veille ou revient au premier plan). Asynchrone : l'arrêt attend la fin du
+/// fil de lecture sans bloquer le fil principal de l'interface.
 #[tauri::command]
-pub fn native_gamepad_set_active(app: tauri::AppHandle, active: bool) -> bool {
+pub async fn native_gamepad_set_active(app: tauri::AppHandle, active: bool) -> bool {
     set_native_gamepad_active(&app, active)
 }
 
@@ -41,6 +42,35 @@ mod protocol {
     /// Boutons au format W3C standard (+ clic du pavé tactile en 17).
     const PAD_BUTTON_COUNT: usize = 18;
     const PAD_AXES_COUNT: usize = 4;
+
+    /// Vrai si le chemin d'interface HID désigne une connexion Bluetooth :
+    /// soit l'énumérateur (BTHENUM / BTHLEDEVICE), soit le service HID
+    /// Bluetooth présent dans le chemin (`\\?\hid#{00001124-...}_vid&...`),
+    /// qui est la forme réelle d'une DualShock 4 appairée en Bluetooth.
+    pub fn is_bluetooth_path(path: &[u16]) -> bool {
+        let text: String = path
+            .iter()
+            .map(|&unit| {
+                if unit < 0x80 {
+                    (unit as u8).to_ascii_lowercase() as char
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        text.contains("bthenum")
+            || text.contains("bthledevice")
+            || text.contains("00001124-0000-1000-8000-00805f9b34fb")
+            || text.contains("00001812-0000-1000-8000-00805f9b34fb")
+    }
+
+    /// Rapport de fonctionnalité de calibrage de la DualShock 4 : 0x05 en
+    /// Bluetooth, 0x02 en USB, toujours dans un tampon de 41 octets (comme
+    /// DS4Windows). En Bluetooth, sa lecture débloque les rapports complets
+    /// 0x11 (78 octets), qui contiennent la batterie.
+    pub fn calibration_feature_report(bluetooth: bool) -> (u8, usize) {
+        (if bluetooth { 0x05 } else { 0x02 }, 41)
+    }
 
     /// État d'une manette prêt pour le frontend (même forme que Gamepad).
     #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -203,7 +233,8 @@ mod protocol {
 #[cfg(target_os = "windows")]
 mod reader {
     use super::protocol::{
-        parse_ds4_battery, parse_ds4_report, states_differ, NativePadState,
+        calibration_feature_report, is_bluetooth_path, parse_ds4_battery, parse_ds4_report,
+        states_differ, NativePadState,
     };
     use std::mem::size_of;
     use std::ptr;
@@ -216,13 +247,13 @@ mod reader {
     use winapi::shared::hidpi::{HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS};
     use winapi::shared::hidsdi::{
         HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
-        HidD_GetProductString, HIDD_ATTRIBUTES,
+        HidD_GetProductString, HidD_SetNumInputBuffers, HIDD_ATTRIBUTES,
     };
     use winapi::shared::hidusage::{
         HID_USAGE_GENERIC_GAMEPAD, HID_USAGE_GENERIC_JOYSTICK, HID_USAGE_PAGE_GENERIC,
     };
     use winapi::shared::minwindef::{DWORD, FALSE, LPVOID, TRUE};
-    use winapi::shared::winerror::{ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, WAIT_TIMEOUT};
+    use winapi::shared::winerror::{ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, WAIT_TIMEOUT};
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::fileapi::{CreateFileW, ReadFile, OPEN_EXISTING};
     use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -251,9 +282,15 @@ mod reader {
     /// en USB) : les changements rapides sont regroupés, sans retard visible.
     const EMIT_EVERY: Duration = Duration::from_millis(8);
     const SCAN_INTERVAL_MS: u32 = 500;
-    /// Délai maximal d'attente d'un rapport : permet de vérifier l'arrêt et
-    /// la présence de la manette même si une lecture Bluetooth reste bloquée.
+    /// Tranche d'attente d'un rapport : réagit vite à l'arrêt du lecteur.
     const READ_TIMEOUT_MS: u32 = 250;
+    /// Inactivité avant de vérifier que la manette est toujours là (au repos,
+    /// une DualShock 4 n'envoie plus de rapport). La lecture en attente n'est
+    /// annulée qu'à ce moment-là, jamais à chaque tranche d'attente.
+    const IDLE_PROBE_AFTER: Duration = Duration::from_secs(2);
+    /// Pause après une déconnexion avant de rescanner, pour ne jamais boucler
+    /// à vide si Windows laisse l'interface un instant dans sa liste.
+    const RECONNECT_DELAY_MS: u32 = 100;
     const DEFAULT_PRODUCT_NAME: &str = "Wireless Controller";
     const BATTERY_UNKNOWN: u8 = u8::MAX;
 
@@ -271,7 +308,9 @@ mod reader {
 
     struct Ds4Device {
         handle: HANDLE,
+        path: Vec<u16>,
         id: String,
+        product_id: u16,
         adapter: bool,
         report_len: usize,
     }
@@ -291,6 +330,7 @@ mod reader {
                 unsafe { SetEvent(reader.stop_event as HANDLE) };
                 let _ = reader.join.join();
                 unsafe { CloseHandle(reader.stop_event as HANDLE) };
+                BATTERY.store(BATTERY_UNKNOWN, Ordering::Relaxed);
             }
             return false;
         }
@@ -360,9 +400,213 @@ mod reader {
                         return;
                     }
                     emit(&app, &NativePadState::disconnected());
+                    wait_stop(stop, RECONNECT_DELAY_MS);
                 }
                 None => wait_stop(stop, SCAN_INTERVAL_MS),
             }
+        }
+    }
+
+    enum ReadStep {
+        Report(usize),
+        Continue,
+        Disconnected,
+        Stopped,
+    }
+
+    /// Annule la lecture en attente et attend sa fin réelle : le tampon et la
+    /// structure OVERLAPPED ne doivent plus être touchés par le noyau après
+    /// cette fonction. Renvoie le nombre d'octets si un rapport était déjà
+    /// arrivé avant l'annulation.
+    fn cancel_pending(handle: HANDLE, overlapped: &mut OVERLAPPED) -> Option<usize> {
+        unsafe {
+            CancelIoEx(handle, overlapped);
+            let mut bytes: DWORD = 0;
+            if GetOverlappedResult(handle, overlapped, &mut bytes, TRUE) != 0 {
+                Some(bytes as usize)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Vérifie que la manette est toujours branchée en rouvrant son interface
+    /// (VID/PID identiques). Une annulation de lecture n'est jamais prise pour
+    /// une déconnexion : seule la disparition réelle de l'interface compte.
+    fn device_alive(device: &Ds4Device) -> bool {
+        let query = open_device(&device.path, GENERIC_READ, 0);
+        if !valid_handle(query) {
+            return false;
+        }
+        let mut attributes: HIDD_ATTRIBUTES = unsafe { std::mem::zeroed() };
+        attributes.Size = size_of::<HIDD_ATTRIBUTES>() as DWORD;
+        let ok = unsafe { HidD_GetAttributes(query, &mut attributes) } != 0;
+        unsafe { CloseHandle(query) };
+        ok && attributes.VendorID == SONY_VENDOR_ID && attributes.ProductID == device.product_id
+    }
+
+    /// Démarre une lecture HID. `Ok(None)` : lecture en attente ;
+    /// `Ok(Some(n))` : terminée immédiatement avec `n` octets ; `Err(code)` :
+    /// échec immédiat.
+    fn begin_read(
+        device: &Ds4Device,
+        read_event: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        buffer: &mut [u8],
+    ) -> Result<Option<usize>, DWORD> {
+        unsafe {
+            ResetEvent(read_event);
+            *overlapped = std::mem::zeroed();
+            overlapped.hEvent = read_event;
+        }
+        let mut bytes: DWORD = 0;
+        let ok = unsafe {
+            ReadFile(
+                device.handle,
+                buffer.as_mut_ptr() as LPVOID,
+                buffer.len() as DWORD,
+                &mut bytes,
+                overlapped,
+            )
+        };
+        if ok != 0 {
+            return Ok(Some(bytes as usize));
+        }
+        let error = unsafe { GetLastError() };
+        if error == ERROR_IO_PENDING {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Une étape de lecture : attend un rapport sur l'événement HID, et
+    /// n'annule la lecture qu'après une longue inactivité pour vérifier que
+    /// la manette est toujours là. Une lecture Bluetooth reste donc en attente
+    /// sans être relancée sans cesse, et aucune annulation n'est prise pour
+    /// une déconnexion.
+    fn next_read(
+        device: &Ds4Device,
+        stop: HANDLE,
+        read_event: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        buffer: &mut [u8],
+        pending: &mut bool,
+        started: &mut Instant,
+    ) -> ReadStep {
+        if !*pending {
+            match begin_read(device, read_event, overlapped, buffer) {
+                Ok(Some(0)) => {
+                    return if stop_requested(stop) {
+                        ReadStep::Stopped
+                    } else {
+                        ReadStep::Disconnected
+                    };
+                }
+                Ok(Some(bytes)) => return ReadStep::Report(bytes),
+                Ok(None) => {
+                    *pending = true;
+                    *started = Instant::now();
+                }
+                // Échec immédiat de ReadFile (hors attente) : la manette n'est
+                // plus joignable. Le scan suivant la retrouvera si elle revient.
+                Err(_) => {
+                    return if stop_requested(stop) {
+                        ReadStep::Stopped
+                    } else {
+                        ReadStep::Disconnected
+                    };
+                }
+            }
+        }
+
+        let events = [read_event, stop];
+        let wait = unsafe {
+            WaitForMultipleObjects(
+                events.len() as DWORD,
+                events.as_ptr(),
+                FALSE,
+                READ_TIMEOUT_MS,
+            )
+        };
+
+        if wait == WAIT_OBJECT_0 + 1 {
+            // Arrêt demandé : annuler et récolter la lecture en attente.
+            cancel_pending(device.handle, overlapped);
+            *pending = false;
+            return ReadStep::Stopped;
+        }
+
+        if wait == WAIT_OBJECT_0 {
+            let mut bytes: DWORD = 0;
+            let ok = unsafe { GetOverlappedResult(device.handle, overlapped, &mut bytes, FALSE) };
+            if ok == 0 {
+                let error = unsafe { GetLastError() };
+                if error == ERROR_IO_INCOMPLETE {
+                    // Toujours en cours : continuer à attendre sans relancer.
+                    *pending = true;
+                    return ReadStep::Continue;
+                }
+                *pending = false;
+                // Erreur de lecture (manette partie, pile Bluetooth, etc.).
+                // La lecture n'a pas été annulée par nous : c'est une vraie
+                // perte de la manette.
+                return if stop_requested(stop) {
+                    ReadStep::Stopped
+                } else {
+                    ReadStep::Disconnected
+                };
+            }
+            *pending = false;
+            if bytes == 0 {
+                return if stop_requested(stop) {
+                    ReadStep::Stopped
+                } else {
+                    ReadStep::Disconnected
+                };
+            }
+            return ReadStep::Report(bytes as usize);
+        }
+
+        if wait == WAIT_TIMEOUT {
+            if started.elapsed() < IDLE_PROBE_AFTER {
+                return ReadStep::Continue;
+            }
+            // Manette silencieuse depuis longtemps : annuler la lecture pour
+            // vérifier qu'elle est toujours là. Si un rapport est arrivé juste
+            // avant l'annulation, il est récupéré et traité.
+            if let Some(bytes) = cancel_pending(device.handle, overlapped) {
+                *pending = false;
+                if bytes > 0 {
+                    return ReadStep::Report(bytes);
+                }
+                return if device_alive(device) {
+                    ReadStep::Continue
+                } else {
+                    ReadStep::Disconnected
+                };
+            }
+            *pending = false;
+            if stop_requested(stop) {
+                return ReadStep::Stopped;
+            }
+            return if device_alive(device) {
+                ReadStep::Continue
+            } else {
+                ReadStep::Disconnected
+            };
+        }
+
+        // WAIT_FAILED ou valeur inattendue : ne pas laisser une lecture
+        // orpheline derrière soi.
+        cancel_pending(device.handle, overlapped);
+        *pending = false;
+        if stop_requested(stop) {
+            ReadStep::Stopped
+        } else if device_alive(device) {
+            ReadStep::Continue
+        } else {
+            ReadStep::Disconnected
         }
     }
 
@@ -374,103 +618,59 @@ mod reader {
         if read_event.is_null() {
             return false;
         }
-        let mut buffer = vec![0u8; device.report_len.max(128)];
+        let mut buffer = vec![0u8; device.report_len.max(64)];
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let mut pending = false;
+        let mut started = Instant::now();
         let mut last_sent: Option<NativePadState> = None;
         let mut last_emit = Instant::now()
             .checked_sub(EMIT_EVERY)
             .unwrap_or_else(Instant::now);
         let stopped = loop {
             if stop_requested(stop) {
+                if pending {
+                    cancel_pending(device.handle, &mut overlapped);
+                }
                 break true;
             }
-            unsafe { ResetEvent(read_event) };
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = read_event;
-            let mut read: DWORD = 0;
-            let ok = unsafe {
-                ReadFile(
-                    device.handle,
-                    buffer.as_mut_ptr() as LPVOID,
-                    buffer.len() as DWORD,
-                    &mut read,
-                    &mut overlapped,
-                )
-            };
-            let mut bytes = read;
-            if ok == 0 {
-                let error = unsafe { GetLastError() };
-                if error != ERROR_IO_PENDING {
-                    if error == ERROR_OPERATION_ABORTED && stop_requested(stop) {
-                        break true;
+            match next_read(
+                device,
+                stop,
+                read_event,
+                &mut overlapped,
+                &mut buffer,
+                &mut pending,
+                &mut started,
+            ) {
+                ReadStep::Stopped => break true,
+                ReadStep::Disconnected => {
+                    if pending {
+                        cancel_pending(device.handle, &mut overlapped);
                     }
                     break false;
                 }
-                let events = [read_event, stop];
-                let wait = unsafe {
-                    WaitForMultipleObjects(
-                        events.len() as DWORD,
-                        events.as_ptr(),
-                        FALSE,
-                        READ_TIMEOUT_MS,
-                    )
-                };
-                if wait == WAIT_OBJECT_0 + 1 {
-                    unsafe {
-                        CancelIoEx(device.handle, &mut overlapped);
-                        let mut ignored: DWORD = 0;
-                        GetOverlappedResult(device.handle, &mut overlapped, &mut ignored, TRUE);
+                ReadStep::Continue => continue,
+                ReadStep::Report(bytes) => {
+                    let length = bytes.min(buffer.len());
+                    if length == 0 {
+                        continue;
                     }
-                    break true;
-                }
-                if wait == WAIT_TIMEOUT {
-                    // Lecture toujours en attente : on l'annule pour vérifier
-                    // l'arrêt et la présence de la manette, puis on la relance.
-                    // Une erreur autre qu'une annulation normale signale que
-                    // la manette n'est plus là (souvent en Bluetooth).
-                    let cancelled = unsafe {
-                        CancelIoEx(device.handle, &mut overlapped);
-                        let mut ignored: DWORD = 0;
-                        GetOverlappedResult(device.handle, &mut overlapped, &mut ignored, TRUE)
+                    if let Some(level) = parse_ds4_battery(&buffer[..length]) {
+                        BATTERY.store(level, Ordering::Relaxed);
+                    }
+                    let Some(reading) = parse_ds4_report(&buffer[..length], device.adapter) else {
+                        continue;
                     };
-                    if cancelled == 0 {
-                        let error = unsafe { GetLastError() };
-                        if error != ERROR_OPERATION_ABORTED && !stop_requested(stop) {
-                            break false;
-                        }
+                    let state = NativePadState::from_reading(device.id.clone(), reading);
+                    let changed = last_sent
+                        .as_ref()
+                        .is_none_or(|previous| states_differ(previous, &state));
+                    if changed && last_emit.elapsed() >= EMIT_EVERY {
+                        emit(app, &state);
+                        last_sent = Some(state);
+                        last_emit = Instant::now();
                     }
-                    continue;
                 }
-                if wait != WAIT_OBJECT_0 {
-                    break false;
-                }
-                if unsafe {
-                    GetOverlappedResult(device.handle, &mut overlapped, &mut bytes, FALSE)
-                } == 0
-                {
-                    if stop_requested(stop) {
-                        break true;
-                    }
-                    break false;
-                }
-            }
-            let length = bytes as usize;
-            if length == 0 || length > buffer.len() {
-                continue;
-            }
-            if let Some(level) = parse_ds4_battery(&buffer[..length]) {
-                BATTERY.store(level, Ordering::Relaxed);
-            }
-            let Some(reading) = parse_ds4_report(&buffer[..length], device.adapter) else {
-                continue;
-            };
-            let state = NativePadState::from_reading(device.id.clone(), reading);
-            let changed = last_sent
-                .as_ref()
-                .is_none_or(|previous| states_differ(previous, &state));
-            if changed && last_emit.elapsed() >= EMIT_EVERY {
-                emit(app, &state);
-                last_sent = Some(state);
-                last_emit = Instant::now();
             }
         };
         unsafe { CloseHandle(read_event) };
@@ -509,7 +709,6 @@ mod reader {
         /// les autres interfaces HID du contrôleur (audio, micro, etc.).
         gamepad: bool,
         input_report_len: usize,
-        feature_report_len: usize,
     }
 
     fn device_caps(handle: HANDLE) -> Option<DeviceCaps> {
@@ -530,31 +729,43 @@ mod reader {
             Some(DeviceCaps {
                 gamepad,
                 input_report_len: usize::from(caps.InputReportByteLength).max(64),
-                feature_report_len: usize::from(caps.FeatureReportByteLength),
             })
         }
     }
 
-    /// Demande le rapport de fonctionnalité 0x02 (calibrage) une fois la
-    /// manette ouverte. En Bluetooth, la DualShock 4 n'envoie que le rapport
-    /// court 0x01, sans batterie, tant que personne ne l'a demandé ; après
-    /// cette lecture elle envoie le rapport complet 0x11 (78 octets), qui
-    /// contient la batterie. En USB, la lecture est sans effet. Un échec est
-    /// ignoré : le rapport court reste lu normalement.
-    fn request_full_reports(handle: HANDLE, feature_report_len: usize) {
-        if feature_report_len < 2 {
-            return;
+    /// Demande le rapport de fonctionnalité de calibrage une fois la manette
+    /// ouverte : 0x05 en Bluetooth, 0x02 en USB (tampon de 41 octets). En
+    /// Bluetooth, la DualShock 4 n'envoie que le rapport court 0x01, sans
+    /// batterie, tant que personne ne l'a demandé ; après cette lecture elle
+    /// envoie le rapport complet 0x11 (78 octets), qui contient la batterie.
+    /// En USB, la lecture est sans effet. Un échec est ignoré : le rapport
+    /// court reste lu normalement.
+    fn request_full_reports(handle: HANDLE, bluetooth: bool) {
+        let (id, len) = calibration_feature_report(bluetooth);
+        // En Bluetooth, la manette peut refuser la première lecture (radio
+        // occupée) : quelques essais, comme DS4Windows, avant d'abandonner.
+        let attempts = if bluetooth { 5 } else { 1 };
+        for attempt in 1..=attempts {
+            let mut report = vec![0u8; len];
+            report[0] = id;
+            let ok = unsafe {
+                HidD_GetFeature(handle, report.as_mut_ptr() as LPVOID, report.len() as DWORD)
+            } != 0;
+            if ok {
+                return;
+            }
+            if attempt < attempts {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
-        // Windows attend un tampon de la taille FeatureReportByteLength de la
-        // collection, avec l'identifiant du rapport dans le premier octet.
-        let mut report = vec![0u8; feature_report_len];
-        report[0] = 0x02;
-        unsafe {
-            HidD_GetFeature(handle, report.as_mut_ptr() as LPVOID, report.len() as DWORD);
-        }
+        eprintln!(
+            "[manette] rapport de calibrage 0x{id:02x} refusé : lecture en mode rapport court"
+        );
     }
 
     fn product_name(handle: HANDLE) -> String {
+        // Tampon large (128 caractères UTF-16), comme hidapi : le nom est
+        // purement cosmétique, un échec retombe sur le nom par défaut.
         let mut buffer = [0u16; 128];
         let ok = unsafe {
             HidD_GetProductString(
@@ -701,13 +912,19 @@ mod reader {
             if !valid_handle(handle) {
                 continue;
             }
-            request_full_reports(handle, caps.feature_report_len);
+            // 64 rapports d'entrée en attente : la manette Bluetooth peut en
+            // envoyer plusieurs d'affilée sans en perdre.
+            unsafe { HidD_SetNumInputBuffers(handle, 64) };
+            let bluetooth = is_bluetooth_path(&path);
+            request_full_reports(handle, bluetooth);
             let id = format!(
                 "{name} (STANDARD GAMEPAD Vendor: {SONY_VENDOR_ID:04x} Product: {product_id:04x})"
             );
             return Some(Ds4Device {
                 handle,
+                path,
                 id,
+                product_id,
                 adapter: product_id == DS4_ADAPTER_PRODUCT_ID,
                 report_len: caps.input_report_len,
             });
@@ -719,8 +936,31 @@ mod reader {
 #[cfg(test)]
 mod tests {
     use super::protocol::{
-        parse_ds4_battery, parse_ds4_report, states_differ, NativePadState,
+        calibration_feature_report, is_bluetooth_path, parse_ds4_battery, parse_ds4_report,
+        states_differ, NativePadState,
     };
+
+    #[test]
+    fn bluetooth_paths_and_calibration_reports_are_recognized() {
+        // Chemin réel d'une DualShock 4 Bluetooth : le service HID 0x1124 y
+        // figure, sans « BTHENUM » (qui n'est que dans le nœud parent).
+        let bluetooth: Vec<u16> = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc&col01#7&1a2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .encode_utf16()
+            .collect();
+        let bluetooth_le: Vec<u16> = r"\\?\hid#bthledevice#{1812}#7&2b3c4d5e&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .encode_utf16()
+            .collect();
+        let usb: Vec<u16> = r"\\?\hid#vid_054c&pid_09cc&mi_03#7&2b3c4d5e&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .encode_utf16()
+            .collect();
+        assert!(is_bluetooth_path(&bluetooth));
+        assert!(is_bluetooth_path(&bluetooth_le));
+        assert!(!is_bluetooth_path(&usb));
+        assert!(!is_bluetooth_path(&[]));
+        // 0x05 en Bluetooth, 0x02 en USB, tampon de 41 octets dans les deux cas.
+        assert_eq!(calibration_feature_report(true), (0x05, 41));
+        assert_eq!(calibration_feature_report(false), (0x02, 41));
+    }
 
     /// Rapport DS4 : USB 0x01 (64 octets) ou Bluetooth complet 0x11 (78),
     /// l'état commence après l'identifiant (et les 2 octets Bluetooth).

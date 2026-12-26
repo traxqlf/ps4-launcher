@@ -11,11 +11,11 @@ import { setGamepadWindowFocused } from "./useGamepad";
 /**
  * Verrou audio unique du launcher.
  *
- * Le moteur audio et les bruitages UI suivent uniquement le focus réel de la
- * fenêtre : au retour sur le launcher, la navigation redevient sonore même si
- * un jeu tourne encore en arrière-plan. La musique de thème et la musique du
- * menu restent, elles, coupées pendant toute la session de jeu (état publié
- * par Ps4Home via `setGameAudioBlocked`).
+ * Tant que le launcher est au premier plan ET hors session de jeu, le moteur
+ * audio et les bruitages UI fonctionnent. Dès qu'un jeu est lancé (splash ou
+ * partie en cours), tout le son du launcher est coupé : ni musique, ni thème,
+ * ni bruitages UI, même si la fenêtre revient au premier plan pendant que le
+ * jeu tourne (état publié via `setGameAudioBlocked`).
  *
  * L'état est appliqué sans passer par un rendu React, pour couper le son dans
  * le même tick qu'un Alt-Tab ou qu'un lancement.
@@ -25,8 +25,8 @@ let gameBlocked = false;
 const gameBlockedListeners = new Set<() => void>();
 
 /**
- * Vrai pendant un lancement ou une session de jeu : la musique de fond est
- * coupée. Les bruitages UI, eux, restent autorisés au premier plan.
+ * Vrai pendant un lancement ou une session de jeu : tout le son du launcher
+ * est coupé (musique, thème et bruitages UI confondus).
  */
 export function setGameAudioBlocked(blocked: boolean): void {
   if (gameBlocked === blocked) return;
@@ -36,7 +36,7 @@ export function setGameAudioBlocked(blocked: boolean): void {
 }
 
 export interface AudioGate {
-  /** Vrai uniquement quand la fenêtre est au premier plan. */
+  /** Vrai uniquement au premier plan et hors session de jeu. */
   canPlayAudio: boolean;
   /** Même valeur, lisible immédiatement (sans attendre le prochain rendu). */
   canPlayAudioRef: RefObject<boolean>;
@@ -69,10 +69,9 @@ export function useAudioGate(): AudioGate {
     const commit = () => {
       if (disposed) return;
       const foreground = focusIntentRef.current && !document.hidden;
-      // Le moteur et les bruitages UI suivent le premier plan, pas la session
-      // de jeu : au retour sur le launcher, les sons de navigation répondent
-      // immédiatement même si le jeu continue en arrière-plan.
-      const allowed = foreground;
+      // Le son n'est autorisé qu'au premier plan et hors session de jeu :
+      // un jeu lancé coupe tout le launcher, même après un retour sur celui-ci.
+      const allowed = foreground && !gameBlocked;
 
       setAudioAllowed(allowed);
       // La boucle manette et les animations CSS se figent hors premier plan.

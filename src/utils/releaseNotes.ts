@@ -21,6 +21,13 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.0.6",
+    highlights: [
+      "Le son du launcher est coupé dès le lancement d'un jeu : musique, thème et bruitages restent muets pendant toute la partie, même si tu reviens sur le launcher.",
+      "La DualShock 4 native est prioritaire sur la copie de la WebView2 : la connexion Bluetooth est reconnue, la lecture reste stable et la batterie s'affiche.",
+    ],
+  },
+  {
     version: "1.0.5",
     highlights: [
       "DualShock 4 en Bluetooth sous Windows : la batterie s'affiche maintenant dans le launcher, comme en USB.",

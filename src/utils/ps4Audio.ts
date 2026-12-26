@@ -70,9 +70,8 @@ let bgmMuted = readBgmMuted();
 // le pilote via `useAudioGate` ; on démarre ouvert pour que le thème de
 // connexion ne soit jamais coupé par un faux négatif au montage.
 let audioAllowed = true;
-// Session de jeu en cours : les bruitages UI restent possibles au retour au
-// launcher, mais aucune musique de fond ne doit reprendre tant que le
-// processus du jeu tourne.
+// Session de jeu en cours (lancement ou partie) : tout le son du launcher est
+// coupé, bruitages UI compris, même si la fenêtre revient au premier plan.
 let gameSessionRunning = false;
 // Pistes HTMLAudioElement interrompues par le verrou, à reprendre au retour.
 let loginThemeGatePaused = false;
@@ -80,19 +79,33 @@ let loginJingleGatePaused = false;
 
 /**
  * Publie l'état réel de la session de jeu au moteur audio. Une session active
- * coupe toute musique de fond (menu et thème) sans toucher au moteur ni aux
- * bruitages UI, qui suivent uniquement le focus de la fenêtre.
+ * coupe tout le son du launcher (musique du menu, thème, bruitages UI, sons de
+ * connexion) et suspend le moteur Web Audio, quel que soit le focus.
  */
 export function setGameSessionRunning(running: boolean): void {
   if (gameSessionRunning === running) return;
   gameSessionRunning = running;
   if (running) {
-    pauseBgm();
+    silenceForGameSession();
     return;
   }
   // Une demande de musique a pu être mémorisée pendant la partie (fin du
   // jingle de connexion, reprise différée) : elle part maintenant.
   if (bgmRequested) resumeBgm();
+}
+
+/**
+ * Silence total et immédiat pour une session de jeu : voix du thème arrêtées
+ * sans fondu, musique et sons de connexion mis en pause, chargements en vol
+ * annulés, moteur Web Audio suspendu. Rien ne doit survivre en arrière-plan.
+ */
+function silenceForGameSession(): void {
+  pauseBgm();
+  loginThemeGatePaused = false;
+  loginJingleGatePaused = false;
+  themeLoadToken += 1;
+  killThemeVoices();
+  suspendAudioEngine();
 }
 
 /** Vrai tant que l'application peut émettre du son (premier plan, hors jeu). */
@@ -108,10 +121,13 @@ export function isAudioAllowed(): boolean {
  * revenu sur le launcher.
  */
 export function setAudioAllowed(allowed: boolean): void {
-  if (audioAllowed === allowed) return;
-  audioAllowed = allowed;
+  // Jamais de son pendant une session de jeu, même si la fenêtre revient au
+  // premier plan : seule la fin de la session rouvre le verrou.
+  const effective = allowed && !gameSessionRunning;
+  if (audioAllowed === effective) return;
+  audioAllowed = effective;
 
-  if (!allowed) {
+  if (!audioAllowed) {
     window.clearInterval(fadeTimer);
     // Aucune boucle de rattrapage ne doit survivre en arrière-plan (0 % CPU).
     stopUnlockWatcher();
@@ -187,14 +203,20 @@ function getContext(): AudioContext | null {
       // La manette ne compte pas comme geste utilisateur : on débloque l'audio
       // au premier clic / touche pour que les bruitages suivants sortent.
       const unlock = () => {
-        if (context?.state === "suspended") void context.resume();
+        if (
+          audioAllowed &&
+          !gameSessionRunning &&
+          context?.state === "suspended"
+        ) {
+          void context.resume();
+        }
       };
       window.addEventListener("pointerdown", unlock, { once: true });
       window.addEventListener("keydown", unlock, { once: true });
     }
     // Ne jamais réveiller le contexte tant que le verrou audio est fermé :
     // un bruitage refusé ne doit pas relancer la musique en arrière-plan.
-    if (audioAllowed && context.state === "suspended") {
+    if (audioAllowed && !gameSessionRunning && context.state === "suspended") {
       void context.resume().catch(() => {});
     }
     return context;
@@ -257,7 +279,7 @@ function allow(name: SoundName): boolean {
 
 function play(name: SoundName, volume: number) {
   // Jeu en cours ou fenêtre en arrière-plan : aucun bruitage UI ne sort.
-  if (bgmMuted || !audioAllowed) return;
+  if (bgmMuted || !audioAllowed || gameSessionRunning) return;
   const audio = getContext();
   if (!audio) return;
 
@@ -287,7 +309,7 @@ let lastPreviewAt = 0;
 
 /** Rejoue le curseur au volume d'effets courant (aperçu en direct PS4). */
 export function previewEffectsVolume(): void {
-  if (bgmMuted || !audioAllowed) return;
+  if (bgmMuted || !audioAllowed || gameSessionRunning) return;
 
   const now = performance.now();
   if (now - lastPreviewAt < PREVIEW_INTERVAL_MS) return;
@@ -352,7 +374,7 @@ export function updateAudioSettings(
 
   // Chaque interaction réveille le contexte (WKWebView le suspend au repos),
   // sauf si le verrou audio est fermé (jeu lancé, fenêtre en arrière-plan).
-  if (audioAllowed && context?.state === "suspended") {
+  if (audioAllowed && !gameSessionRunning && context?.state === "suspended") {
     void context.resume().catch(() => {});
   }
   applyAudioSettings();
@@ -599,7 +621,12 @@ export async function playThemeMusic(
   if (gameSessionRunning) return false;
   const audio = getContext();
   if (!audio) return false;
-  if (audio.state === "suspended") void audio.resume().catch(() => {});
+  // Verrou fermé (fenêtre en arrière-plan) : le contexte reste suspendu. Le
+  // thème démarre silencieusement et se fera entendre au retour au premier
+  // plan ; pendant un jeu, `setGameSessionRunning` a déjà tout arrêté.
+  if (audio.state === "suspended" && audioAllowed) {
+    void audio.resume().catch(() => {});
+  }
   if (!ensureThemeChain(audio)) return false;
 
   const token = ++themeLoadToken;
@@ -608,8 +635,9 @@ export async function playThemeMusic(
     buffer = await loadThemeBuffer(audio, src, filePath);
     if (!buffer) return false;
   }
-  // Un arrêt ou un autre thème a été demandé pendant le décodage.
-  if (token !== themeLoadToken) return false;
+  // Un arrêt, un autre thème ou une session de jeu est survenu pendant le
+  // décodage.
+  if (token !== themeLoadToken || gameSessionRunning) return false;
 
   themeBuffer = buffer;
   themeBufferSrc = src;
@@ -736,7 +764,7 @@ let bgmWarned = false;
 export function startLoginTheme() {
   if (loginThemeStarted || typeof window === "undefined") return;
   loginThemeStarted = true;
-  if (bgmMuted || !audioAllowed) return;
+  if (bgmMuted || !audioAllowed || gameSessionRunning) return;
 
   try {
     const audio = new Audio(LOGIN_THEME_SRC);
@@ -759,7 +787,7 @@ export function playLoginJingle() {
   if (loginJinglePlayed || typeof window === "undefined") return;
   loginJinglePlayed = true;
   fadeOutLoginTheme();
-  if (bgmMuted || !audioAllowed) return;
+  if (bgmMuted || !audioAllowed || gameSessionRunning) return;
 
   try {
     const audio = new Audio(LOGIN_JINGLE_SRC);
@@ -864,11 +892,18 @@ function fadeBgmTo(target: number, durationMs = BGM_FADE_MS) {
 }
 
 function unlockAudioContext() {
-  if (context?.state === "suspended") void context.resume();
+  if (
+    audioAllowed &&
+    !gameSessionRunning &&
+    context?.state === "suspended"
+  ) {
+    void context.resume();
+  }
 }
 
 function tryUnlock() {
   stopUnlockWatcher();
+  if (!audioAllowed || gameSessionRunning) return;
   unlockAudioContext();
   if (bgmRequested && !bgmMuted) playBgmWithFade();
 }
@@ -886,7 +921,7 @@ function stopUnlockWatcher() {
  * clic / touche / bouton manette pour relancer la lecture.
  */
 function watchUnlock() {
-  if (unlockWatcher !== null) return;
+  if (unlockWatcher !== null || !audioAllowed || gameSessionRunning) return;
   window.addEventListener("pointerdown", tryUnlock, true);
   window.addEventListener("keydown", tryUnlock, true);
   unlockWatcher = window.setInterval(() => {
@@ -900,9 +935,9 @@ function watchUnlock() {
 }
 
 function playBgmWithFade(fadeMs = BGM_FADE_MS) {
-  // Verrou fermé ou jeu en cours : la demande reste en attente
+  // Verrou fermé, jeu en cours ou mode muet : la demande reste en attente
   // (`bgmRequested`), la reprise partira d'elle-même au bon moment.
-  if (!audioAllowed || gameSessionRunning) return;
+  if (!audioAllowed || gameSessionRunning || bgmMuted) return;
   const audio = getBgm();
   if (!audio) return;
   audio.muted = false;

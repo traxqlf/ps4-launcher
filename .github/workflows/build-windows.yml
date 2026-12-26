@@ -99,8 +99,8 @@ jobs:
           body: |
             ## PulsePS4 v${{ steps.manifest.outputs.version }}
 
-            - DualShock 4 : la manette est lue directement sous Windows, sans DS4Windows (USB, Bluetooth et adaptateur sans fil)
-            - Batterie de la DualShock 4 affichée dans le launcher (USB et Bluetooth)
+            - Son : plus aucun son du launcher en arrière-plan pendant un jeu (musique, thème et bruitages coupés, sourdine native de la WebView2)
+            - DualShock 4 : lecture native prioritaire, Bluetooth fiabilisé (connexion, rapports complets, batterie et reconnexion)
             - Lecture de la manette arrêtée pendant les jeux et en arrière-plan (0 % CPU)
           make_latest: true
           fail_on_unmatched_files: true

@@ -19,8 +19,11 @@ export interface NativePadState {
 }
 
 const NATIVE_EVENT = "native-gamepad";
-// Manette Sony déjà exposée par la WebView : ne pas la lire deux fois.
-const SONY_PAD_ID = /vendor:\s*054c\b|dualshock|054c:/i;
+// DualShock 4 exposée par la WebView : écartée quand la lecture native est
+// active, car WebView2 peut en exposer une copie figée ou peu fiable. Les
+// DualSense (même constructeur 054c, autres produits) restent visibles.
+const DS4_PAD_ID =
+  /vendor:\s*054c\s+product:\s*(?:05c4|09cc|0ba0)\b|054c[-:](?:05c4|09cc|0ba0)\b|dualshock/i;
 const STANDARD_BUTTONS = 17;
 const STANDARD_AXES = 4;
 
@@ -50,10 +53,17 @@ function readBrowserGamepads(): (Gamepad | null)[] {
   return baseGetGamepads ? (baseGetGamepads() ?? []) : [];
 }
 
-function browserShowsSonyPad(): boolean {
-  return readBrowserGamepads().some(
-    (entry) => entry?.connected && SONY_PAD_ID.test(entry.id ?? ""),
-  );
+function isDs4Pad(entry: Gamepad | null): boolean {
+  return Boolean(entry?.connected && DS4_PAD_ID.test(entry.id ?? ""));
+}
+
+function browserShowsDs4Pad(): boolean {
+  return readBrowserGamepads().some((entry) => isDs4Pad(entry));
+}
+
+/** Retire les copies DualShock 4 de la WebView quand la lecture native prime. */
+function withoutDs4Pads(pads: (Gamepad | null)[]): (Gamepad | null)[] {
+  return pads.filter((entry) => !isDs4Pad(entry));
 }
 
 function buildSyntheticPad(state: NativePadState): Gamepad {
@@ -105,19 +115,20 @@ export function applyNativePadState(state: NativePadState): void {
     if (announced) announcedPadId = null;
     nativeState = null;
     nativePad = null;
-    if (announced && pad && !browserShowsSonyPad()) {
+    if (announced && pad && !browserShowsDs4Pad()) {
       dispatchGamepadEvent("gamepaddisconnected", pad);
     }
     return;
   }
   nativeState = state;
   nativePad = buildSyntheticPad(state);
-  // La WebView peut exposer la même manette (elle a alors sa propre
-  // notification) : ne pas annoncer une seconde fois la connexion.
+  // Si la WebView liste déjà la DualShock 4, Chromium émet sa propre
+  // notification de connexion : ne pas la doubler. Sinon (WebView2 ne
+  // l'expose pas), le pont natif annonce la manette une seule fois.
   if (
     !previous?.connected &&
     announcedPadId !== state.id &&
-    !browserShowsSonyPad()
+    !browserShowsDs4Pad()
   ) {
     announcedPadId = state.id;
     dispatchGamepadEvent("gamepadconnected", nativePad);
@@ -130,12 +141,15 @@ export function clearNativePad(): void {
   nativePad = null;
 }
 
-/** Manettes de la WebView + manette PS4 lue en HID natif si elle manque. */
+/** Manettes de la WebView + manette PS4 lue en HID natif (prioritaire). */
 export function readAllGamepads(): (Gamepad | null)[] {
-  const pads = Array.from(readBrowserGamepads());
+  const browserPads = Array.from(readBrowserGamepads());
   const pad = nativePad;
-  if (!nativeState?.connected || !pad) return pads;
-  if (browserShowsSonyPad()) return pads;
+  if (!nativeState?.connected || !pad) return browserPads;
+  // La DualShock 4 native prime sur la copie que la WebView2 peut exposer :
+  // on écarte les copies DualShock 4 de la WebView pour éviter doublons et
+  // états incohérents. Les autres manettes (Xbox, DualSense, etc.) restent.
+  const pads = withoutDs4Pads(browserPads);
   pad.index = pads.length;
   pads.push(pad);
   return pads;
@@ -161,12 +175,27 @@ export function installNativeGamepadBridge(): boolean {
   return true;
 }
 
+let activeQueue: Promise<void> = Promise.resolve();
+let pendingActive: boolean | null = null;
+
 function setNativeActive(active: boolean): void {
-  void invoke<boolean>("native_gamepad_set_active", { active }).catch(
-    (cause) => {
-      console.warn("[manette] lecture HID native indisponible:", cause);
-    },
-  );
+  // Les commandes Rust asynchrones peuvent s'exécuter dans le désordre si
+  // deux bascules se croisent (blur puis focus) : on les envoie une par une,
+  // et seule la dernière demande en attente part. Le lecteur ne peut donc
+  // jamais rester arrêté alors que le launcher est actif.
+  pendingActive = active;
+  activeQueue = activeQueue
+    .catch(() => {})
+    .then(() => {
+      if (pendingActive === null) return;
+      const next = pendingActive;
+      pendingActive = null;
+      return invoke<boolean>("native_gamepad_set_active", { active: next })
+        .then(() => undefined)
+        .catch((cause) => {
+          console.warn("[manette] lecture HID native indisponible:", cause);
+        });
+    });
 }
 
 /**
