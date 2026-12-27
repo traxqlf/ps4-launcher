@@ -22,6 +22,7 @@ const BLOCKING_HIDHIDE = {
   active: true,
   inverse: false,
   self_whitelisted: false,
+  invalid_entries: 0,
   whitelisted_apps: ["DS4Windows.exe"],
   hidden_devices: 1,
   hides_ds4: true,
@@ -287,6 +288,7 @@ describe("GamepadDiagnostics", () => {
             active: true,
             inverse: false,
             self_whitelisted: false,
+            invalid_entries: 0,
             whitelisted_apps: ["DS4Windows.exe"],
             hidden_devices: 1,
             hides_ds4: true,
@@ -455,6 +457,7 @@ describe("GamepadDiagnostics", () => {
             active: false,
             inverse: false,
             self_whitelisted: false,
+            invalid_entries: 0,
             whitelisted_apps: [],
             hidden_devices: 0,
             hides_ds4: false,
@@ -514,6 +517,111 @@ describe("GamepadDiagnostics", () => {
     expect(
       screen.queryByText(/HidHide masque la manette/),
     ).not.toBeInTheDocument();
+  });
+
+  it("signale les entrées invalides de HidHide quand PulsePS4 est bloqué", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve(
+          blockedDiagnostic({ ...BLOCKING_HIDHIDE, invalid_entries: 1 }),
+        );
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/Le bouton ci-dessous les retire aussi/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Autoriser PulsePS4 dans HidHide" }),
+    ).toBeInTheDocument();
+  });
+
+  it("propose de réparer la liste HidHide qui contient des entrées invalides", async () => {
+    const invalid = {
+      ...BLOCKING_HIDHIDE,
+      self_whitelisted: true,
+      blocking: false,
+      invalid_entries: 1,
+      whitelisted_apps: ["HidHideClient.exe", "DS4Windows.exe", "pulseps4.exe"],
+    };
+    const repaired = { ...invalid, invalid_entries: 0 };
+    let fixed = false;
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve({
+          ...DIAGNOSTIC,
+          hidhide: fixed ? repaired : invalid,
+        });
+      }
+      if (command === "hidhide_allow_self") {
+        fixed = true;
+        return Promise.resolve(repaired);
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/entrée\(s\) invalide\(s\) ou en double/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/empêcher HidHide Configuration Client de s’ouvrir/),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Réparer la liste HidHide" }),
+    );
+
+    expect(
+      await screen.findByText(/PulsePS4 est autorisé dans HidHide/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Réparer la liste HidHide" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("HidHide ne bloque pas PulsePS4."),
+    ).toBeInTheDocument();
+    expect(
+      mocks.invoke.mock.calls.filter(
+        ([command]) => command === "hidhide_allow_self",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("répare la liste HidHide en mode inversé sans débloquer PulsePS4", async () => {
+    const inverse = {
+      ...BLOCKING_HIDHIDE,
+      inverse: true,
+      self_whitelisted: true,
+      invalid_entries: 2,
+    };
+    const repaired = { ...inverse, invalid_entries: 0 };
+    let fixed = false;
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve(blockedDiagnostic(fixed ? repaired : inverse));
+      }
+      if (command === "hidhide_allow_self") {
+        fixed = true;
+        return Promise.resolve(repaired);
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Réparer la liste HidHide" }),
+    );
+    expect(
+      await screen.findByText(/Liste HidHide réparée\. PulsePS4 reste masqué/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/La liste HidHide est inversée/),
+    ).toBeInTheDocument();
   });
 
   it("se ferme avec Échap puis avec le bouton Fermer", async () => {

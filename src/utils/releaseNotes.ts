@@ -21,6 +21,14 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.1.0",
+    highlights: [
+      "Correction HidHide : le bouton « Autoriser PulsePS4 dans HidHide » écrivait un nom d'image coupé en deux. Ces entrées invalides empêchaient HidHide Configuration Client de s'ouvrir et PulsePS4 n'était toujours pas reconnu.",
+      "Le bouton ajoute maintenant le bon nom et retire les entrées invalides ou en double de la liste HidHide.",
+      "Si la liste HidHide contient des entrées invalides, le diagnostic manette (F8) l'indique et propose de la réparer, même quand PulsePS4 n'est pas bloqué.",
+    ],
+  },
+  {
     version: "1.0.9",
     highlights: [
       "Diagnostic manette (F8) : nouveau bouton « Autoriser PulsePS4 dans HidHide » quand HidHide bloque la manette. PulsePS4 s'ajoute tout seul à la liste des applications autorisées du pilote, sans passer par HidHide Configuration Client.",

@@ -23,6 +23,11 @@ pub struct HidHideInfo {
     pub whitelisted_apps: Vec<String>,
     /// PulsePS4 figure dans la liste des applications autorisées.
     pub self_whitelisted: bool,
+    /// Entrées de la liste blanche qui n'ont pas la forme d'un chemin
+    /// d'application valide, ou qui sont en double : elles empêchent HidHide
+    /// Configuration Client de s'ouvrir et sont retirées à la prochaine
+    /// écriture de PulsePS4.
+    pub invalid_entries: usize,
     /// Nombre d'appareils masqués.
     pub hidden_devices: usize,
     /// Un appareil Sony figure dans les appareils masqués.
@@ -80,6 +85,19 @@ pub fn parse_multi_string(words: &[u16], count: usize) -> Vec<String> {
     entries
 }
 
+/// Première chaîne d'une liste MULTI_SZ UTF-16. `QueryDosDeviceW` renvoie la
+/// ou les cibles du lecteur sous cette forme : chaque chaîne suivie d'un zéro,
+/// puis un zéro final. Seul le premier zéro termine la cible courante ; un zéro
+/// gardé dans un nom d'image couperait l'entrée de la liste blanche en deux.
+#[cfg(any(target_os = "windows", test))]
+pub fn first_utf16_string(words: &[u16]) -> Option<String> {
+    let end = words.iter().position(|&word| word == 0)?;
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&words[..end]))
+}
+
 /// Convertit un chemin DOS (`C:\Dossier\app.exe`) en nom d'image NT
 /// (`\Device\HarddiskVolume3\Dossier\app.exe`) avec la cible du lecteur
 /// renvoyée par `QueryDosDeviceW`. `None` hors chemin de lecteur local.
@@ -88,11 +106,18 @@ pub fn nt_path_from_dos(dos_path: &str, device_target: &str) -> Option<String> {
     let clean = dos_path.trim().trim_matches('"');
     let clean = clean.strip_prefix("\\\\?\\").unwrap_or(clean);
     let bytes = clean.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+    if clean.contains('\0')
+        || bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
         return None;
     }
-    let device = device_target.trim().trim_end_matches('\\');
-    if !device.starts_with("\\Device\\") {
+    // Cible brute acceptée (zéros finaux retirés), mais jamais un zéro au
+    // milieu du nom d'image.
+    let device = device_target.trim().trim_matches('\0').trim_end_matches('\\');
+    if device.contains('\0') || !device.starts_with("\\Device\\") {
         return None;
     }
     let rest = clean[2..].replace('/', "\\");
@@ -130,6 +155,64 @@ pub fn nt_image_matches(entry: &str, exe_nt: &str) -> bool {
     !entry.is_empty() && entry == normalized_image_name(exe_nt)
 }
 
+/// Vrai si l'entrée peut figurer dans la liste blanche de HidHide : nom
+/// d'image NT (`\Device\Volume\…\app.exe`) ou chemin DOS (`C:\…\app.exe`),
+/// terminé par un exécutable. Une entrée tronquée comme
+/// `\Device\HarddiskVolume3` ne désigne aucun processus et fait planter
+/// HidHide Configuration Client quand il affiche la liste.
+#[cfg(any(target_os = "windows", test))]
+pub fn is_valid_whitelist_entry(entry: &str) -> bool {
+    let entry = entry.trim().trim_matches('"');
+    if entry.is_empty() || entry.contains('\0') {
+        return false;
+    }
+    let normalized = entry.replace('/', "\\");
+    let parts: Vec<&str> = normalized
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let rooted = match parts.first() {
+        // \Device\<volume>\<fichier>
+        Some(first) if first.eq_ignore_ascii_case("device") => parts.len() >= 3,
+        // X:\<fichier>
+        Some(first) => {
+            let bytes = first.as_bytes();
+            bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && parts.len() >= 2
+        }
+        None => false,
+    };
+    if !rooted {
+        return false;
+    }
+    let Some(name) = parts.last() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".com") || lower.ends_with(".bin")
+}
+
+/// Liste blanche nettoyée : entrées valides seulement, espaces et guillemets
+/// retirés, sans doublon (casse ignorée), dans l'ordre d'origine.
+#[cfg(any(target_os = "windows", test))]
+pub fn sanitize_whitelist(entries: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for entry in entries {
+        let clean = entry.trim().trim_matches('"').trim();
+        if !is_valid_whitelist_entry(clean) {
+            continue;
+        }
+        let key = normalized_image_name(clean);
+        if kept
+            .iter()
+            .any(|existing| normalized_image_name(existing) == key)
+        {
+            continue;
+        }
+        kept.push(clean.to_string());
+    }
+    kept
+}
+
 /// Vrai si un chemin d'instance de périphérique (liste des appareils masqués
 /// par HidHide) désigne un appareil Sony : `VID_054C` en USB, `VID&0002054C`
 /// en Bluetooth.
@@ -158,13 +241,14 @@ pub fn file_label(path: &str) -> String {
         .to_string()
 }
 
-/// Liste d'applications autorisées complétée avec PulsePS4 : les entrées
-/// existantes sont conservées dans l'ordre, PulsePS4 est ajouté en nom d'image
-/// NT s'il n'y figure pas déjà sous cette forme. Une entrée DOS qui
-/// désignerait PulsePS4 ne suffit pas : le pilote ne compare que le nom NT.
+/// Liste d'applications autorisées nettoyée et complétée avec PulsePS4 : les
+/// entrées valides sont conservées dans l'ordre, les entrées invalides ou en
+/// double sont retirées, et PulsePS4 est ajouté en nom d'image NT s'il n'y
+/// figure pas déjà sous cette forme. Une entrée DOS qui désignerait PulsePS4
+/// ne suffit pas : le pilote ne compare que le nom NT.
 #[cfg(any(target_os = "windows", test))]
 pub fn whitelist_with_self(existing: &[String], exe_nt: &str) -> Vec<String> {
-    let mut entries = existing.to_vec();
+    let mut entries = sanitize_whitelist(existing);
     if !entries.iter().any(|entry| nt_image_matches(entry, exe_nt)) {
         entries.push(exe_nt.to_string());
     }
@@ -204,9 +288,10 @@ pub fn set_whitelist_error(code: u32) -> String {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{
-        build_multi_string, file_label, image_name_matches, instance_is_sony, is_blocking,
-        nt_image_matches, nt_path_from_dos, parse_multi_string, set_whitelist_error,
-        whitelist_with_self, HidHideInfo,
+        build_multi_string, file_label, first_utf16_string, image_name_matches, instance_is_sony,
+        is_blocking, is_valid_whitelist_entry, nt_image_matches, nt_path_from_dos,
+        parse_multi_string, sanitize_whitelist, set_whitelist_error, whitelist_with_self,
+        HidHideInfo,
     };
     use std::ptr;
     use std::sync::Mutex;
@@ -359,13 +444,16 @@ mod imp {
                 ..HidHideInfo::default()
             });
         };
-        let nt_exe = nt_image_name(&exe_path);
+        // Entrées saines seulement : celles que PulsePS4 écrirait à nouveau.
+        let clean = sanitize_whitelist(&whitelist);
+        let invalid_entries = whitelist.len().saturating_sub(clean.len());
+        let nt_exe = nt_image_name(&exe_path).filter(|nt| is_valid_whitelist_entry(nt));
         // Le pilote compare le nom d'image NT du processus : une entrée DOS ne
         // l'autorise pas. Le chemin DOS n'est accepté que si le nom NT n'a pas
         // pu être calculé.
         let self_whitelisted = match nt_exe.as_deref() {
-            Some(nt) => whitelist.iter().any(|entry| nt_image_matches(entry, nt)),
-            None => whitelist
+            Some(nt) => clean.iter().any(|entry| nt_image_matches(entry, nt)),
+            None => clean
                 .iter()
                 .any(|entry| image_name_matches(entry, &exe_path, None)),
         };
@@ -377,8 +465,9 @@ mod imp {
             busy: false,
             active,
             inverse,
-            whitelisted_apps: whitelist.iter().map(|entry| file_label(entry)).collect(),
+            whitelisted_apps: clean.iter().map(|entry| file_label(entry)).collect(),
             self_whitelisted,
+            invalid_entries,
             hidden_devices: blacklist.len(),
             hides_ds4,
             exe_path,
@@ -386,26 +475,36 @@ mod imp {
         })
     }
 
-    /// Ajoute PulsePS4 à la liste blanche du pilote, puis relit l'état pour
-    /// confirmer que HidHide ne bloque plus la manette.
+    /// Ajoute PulsePS4 à la liste blanche du pilote (et retire les entrées
+    /// invalides), puis relit l'état pour confirmer que HidHide ne bloque plus
+    /// la manette.
     pub(super) fn allow_self() -> Result<HidHideInfo, String> {
         write_allow_self()?;
         let fresh = fresh_status();
         match fresh {
-            Some(info) if info.readable && !info.blocking => Ok(info),
             Some(info) if info.busy => Err(BUSY_MESSAGE.to_string()),
+            Some(info) if info.readable && info.invalid_entries > 0 => Err(
+                "HidHide a gardé des entrées invalides dans la liste des applications autorisées : ajoute PulsePS4 à la main dans HidHide Configuration Client."
+                    .to_string(),
+            ),
+            Some(info) if info.readable && !info.blocking => Ok(info),
+            // Liste inversée : la réparation seule est un succès, même si
+            // PulsePS4 y reste (c'est la règle du mode inversé).
+            Some(info) if info.readable && info.inverse => Ok(info),
             Some(info) if info.readable => Err("HidHide n’a pas pris en compte l’autorisation : ajoute PulsePS4 à la main dans HidHide Configuration Client.".to_string()),
             _ => Err("HidHide n’a pas répondu après l’autorisation.".to_string()),
         }
     }
 
-    /// Lit la liste blanche, y ajoute le nom d'image NT de PulsePS4 en gardant
-    /// les entrées existantes, puis écrit la nouvelle liste dans le pilote.
+    /// Lit la liste blanche, retire les entrées invalides ou en double, y
+    /// ajoute le nom d'image NT de PulsePS4 (sauf liste inversée, où l'ajouter
+    /// le masquerait), puis écrit la nouvelle liste dans le pilote.
     fn write_allow_self() -> Result<(), String> {
         let exe_path = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        let Some(nt_exe) = nt_image_name(&exe_path) else {
+        let Some(nt_exe) = nt_image_name(&exe_path).filter(|nt| is_valid_whitelist_entry(nt))
+        else {
             return Err("PulsePS4 n’est pas installé sur un disque local : ajoute-le à la main dans HidHide Configuration Client.".to_string());
         };
         let _serial = lock_device();
@@ -417,17 +516,18 @@ mod imp {
             }
         };
         let handle = ControlHandle(raw);
-        // Liste inversée : y figurer bloquerait PulsePS4 au lieu de l'autoriser.
-        if ioctl_bool(raw, IOCTL_GET_WLINVERSE).unwrap_or(false) {
-            return Err("La liste HidHide est inversée : retire PulsePS4 de la liste des applications autorisées dans HidHide Configuration Client.".to_string());
-        }
+        let inverse = ioctl_bool(raw, IOCTL_GET_WLINVERSE).unwrap_or(false);
         let Some(current) = ioctl_list(raw, IOCTL_GET_WHITELIST) else {
             return Err(
                 "Impossible de lire la liste des applications autorisées de HidHide."
                     .to_string(),
             );
         };
-        let next = whitelist_with_self(&current, &nt_exe);
+        let next = if inverse {
+            sanitize_whitelist(&current)
+        } else {
+            whitelist_with_self(&current, &nt_exe)
+        };
         if next == current {
             return Ok(());
         }
@@ -550,7 +650,11 @@ mod imp {
         if len == 0 {
             return None;
         }
-        let device = String::from_utf16_lossy(&target[..len.saturating_sub(1) as usize]);
+        // QueryDosDeviceW renvoie une liste MULTI_SZ : la cible, un zéro, puis
+        // un zéro final. Garder le premier zéro comme terminaison (jamais dans
+        // le nom d'image : la liste blanche serait coupée en deux entrées).
+        let stored = (len as usize).min(target.len());
+        let device = first_utf16_string(&target[..stored])?;
         nt_path_from_dos(clean, &device)
     }
 }
@@ -558,9 +662,9 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_multi_string, file_label, image_name_matches, instance_is_sony, is_blocking,
-        nt_image_matches, nt_path_from_dos, parse_multi_string, set_whitelist_error,
-        whitelist_with_self,
+        build_multi_string, file_label, first_utf16_string, image_name_matches, instance_is_sony,
+        is_blocking, is_valid_whitelist_entry, nt_image_matches, nt_path_from_dos,
+        parse_multi_string, sanitize_whitelist, set_whitelist_error, whitelist_with_self,
     };
 
     #[test]
@@ -702,5 +806,118 @@ mod tests {
         assert!(set_whitelist_error(5).contains("accès refusé"));
         assert!(set_whitelist_error(5).contains("HidHide Configuration Client"));
         assert!(set_whitelist_error(87).contains("code 87"));
+    }
+
+    #[test]
+    fn dos_device_target_keeps_only_first_multi_string_entry() {
+        // Ce que QueryDosDeviceW écrit pour "C:" : la cible, un zéro, puis un
+        // zéro final. Sans découpe au premier zéro, le nom d'image NT
+        // contenait un zéro et la liste blanche était coupée en deux.
+        let mut words: Vec<u16> = r"\Device\HarddiskVolume3".encode_utf16().collect();
+        words.extend([0, 0]);
+        let device = first_utf16_string(&words).expect("cible du lecteur");
+        assert_eq!(device, r"\Device\HarddiskVolume3");
+        // Plusieurs cibles (anciennes lettres) : la première compte.
+        let mut stacked = words.clone();
+        stacked.extend(r"\Device\HarddiskVolume9".encode_utf16());
+        stacked.extend([0, 0]);
+        assert_eq!(
+            first_utf16_string(&stacked).expect("première cible"),
+            r"\Device\HarddiskVolume3"
+        );
+        assert_eq!(first_utf16_string(&[0, 0]), None);
+        // Tolérance : une cible brute avec ses zéros finaux donne le même nom.
+        let dos = r"C:\Users\Admin\AppData\Local\PulsePS4\pulseps4.exe";
+        let nt = nt_path_from_dos(dos, &format!("{device}\0\0")).expect("nom NT");
+        assert_eq!(
+            nt,
+            r"\Device\HarddiskVolume3\Users\Admin\AppData\Local\PulsePS4\pulseps4.exe"
+        );
+        assert!(!nt.contains('\0'));
+        // Un zéro au milieu d'une cible est refusé.
+        assert_eq!(nt_path_from_dos(dos, "\\Device\\HarddiskVolume3\0\\x"), None);
+    }
+
+    #[test]
+    fn broken_split_entries_are_repaired_on_write() {
+        let nt = r"\Device\HarddiskVolume3\Users\Admin\AppData\Local\PulsePS4\pulseps4.exe";
+        // Ancien bug : un zéro dans l'entrée du bouton la coupait en deux.
+        let broken = format!(
+            "{}{}",
+            r"\Device\HarddiskVolume3",
+            "\0\\Users\\Admin\\AppData\\Local\\PulsePS4\\pulseps4.exe"
+        );
+        let words = build_multi_string(&[broken]);
+        let split = parse_multi_string(&words, words.len());
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0], r"\Device\HarddiskVolume3");
+        assert_eq!(
+            split[1],
+            r"\Users\Admin\AppData\Local\PulsePS4\pulseps4.exe"
+        );
+        assert!(!is_valid_whitelist_entry(&split[0]));
+        assert!(!is_valid_whitelist_entry(&split[1]));
+        // La liste réelle de l'écran F8 : deux entrées saines, les deux
+        // restes coupés, puis PulsePS4 ajouté proprement.
+        let existing = vec![
+            r"\Device\HarddiskVolume3\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideClient.exe".to_string(),
+            r"\Device\HarddiskVolume3\DS4Windows\DS4Windows.exe".to_string(),
+            split[0].clone(),
+            split[1].clone(),
+        ];
+        let next = whitelist_with_self(&existing, nt);
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[0], existing[0]);
+        assert_eq!(next[1], existing[1]);
+        assert_eq!(next[2], nt);
+        // Le MULTI_SZ écrit contient des entrées complètes, sans coupure.
+        let words = build_multi_string(&next);
+        assert_eq!(parse_multi_string(&words, words.len()), next);
+    }
+
+    #[test]
+    fn whitelist_entries_are_validated_and_deduplicated() {
+        // Entrées valides : nom d'image NT ou chemin DOS, avec un exécutable.
+        assert!(is_valid_whitelist_entry(
+            r"\Device\HarddiskVolume3\DS4Windows\DS4Windows.exe"
+        ));
+        assert!(is_valid_whitelist_entry(r"\DEVICE\HarddiskVolume3\Apps\Tool.COM"));
+        assert!(is_valid_whitelist_entry(r"\Device\HarddiskVolume3\Apps\Run.bin"));
+        assert!(is_valid_whitelist_entry(
+            r"C:\Program Files\PulsePS4\pulseps4.exe"
+        ));
+        assert!(is_valid_whitelist_entry(r"C:/Tools/app.exe"));
+        // Entrées invalides : volume seul, fragment sans racine, nom nu,
+        // extension non exécutable, zéro interne.
+        assert!(!is_valid_whitelist_entry(r"\Device\HarddiskVolume3"));
+        assert!(!is_valid_whitelist_entry(r"\Device\HarddiskVolume3\"));
+        assert!(!is_valid_whitelist_entry(
+            r"\Users\Admin\AppData\Local\PulsePS4\pulseps4.exe"
+        ));
+        assert!(!is_valid_whitelist_entry("pulseps4.exe"));
+        assert!(!is_valid_whitelist_entry(
+            r"\Device\HarddiskVolume3\Apps\readme.txt"
+        ));
+        assert!(!is_valid_whitelist_entry(
+            "\\Device\\HarddiskVolume3\\Apps\\a\0.exe"
+        ));
+        assert!(!is_valid_whitelist_entry(""));
+        assert!(!is_valid_whitelist_entry(r"C:\"));
+        // Nettoyage : ordre conservé, doublons et entrées invalides retirés.
+        let entries = vec![
+            "  \\Device\\HarddiskVolume3\\Apps\\Game.exe  ".to_string(),
+            r"\Device\HarddiskVolume3".to_string(),
+            r"\Device\HarddiskVolume3\APPS\GAME.EXE".to_string(),
+            r"\Users\Admin\Fragment.exe".to_string(),
+            r"\Device\HarddiskVolume3\Apps\Other.exe".to_string(),
+        ];
+        let clean = sanitize_whitelist(&entries);
+        assert_eq!(
+            clean,
+            vec![
+                r"\Device\HarddiskVolume3\Apps\Game.exe".to_string(),
+                r"\Device\HarddiskVolume3\Apps\Other.exe".to_string(),
+            ]
+        );
     }
 }

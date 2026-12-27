@@ -44,6 +44,7 @@ interface HidHideInfo {
   active: boolean;
   inverse: boolean;
   self_whitelisted: boolean;
+  invalid_entries: number;
   whitelisted_apps: string[];
   hidden_devices: number;
   hides_ds4: boolean;
@@ -433,7 +434,11 @@ export function GamepadDiagnostics() {
       );
       setAllowNotice({
         tone: "ok",
-        text: "PulsePS4 est autorisé dans HidHide. La manette devrait être lue dans quelques secondes. Sinon, éteins-la et rallume-la, ferme DS4Windows, puis relance PulsePS4.",
+        text: info.blocking
+          ? "Liste HidHide réparée. PulsePS4 reste masqué : la liste est inversée ; retire PulsePS4 de la liste des applications autorisées dans HidHide pour te laisser l’accès."
+          : info.inverse
+            ? "Liste HidHide réparée."
+            : "PulsePS4 est autorisé dans HidHide. La manette devrait être lue dans quelques secondes. Sinon, éteins-la et rallume-la, ferme DS4Windows, puis relance PulsePS4.",
       });
     } catch (cause) {
       setAllowNotice({
@@ -643,13 +648,42 @@ export function GamepadDiagnostics() {
                         HidHide masque la manette à PulsePS4 : c’est pour cela
                         que Windows refuse l’accès.
                       </p>
-                      {hidhide.inverse ? (
+                      {hidhide.invalid_entries > 0 ? (
                         <p>
-                          La liste HidHide est inversée : retire PulsePS4 de la
-                          liste des applications autorisées dans HidHide
-                          Configuration Client (onglet Applications), puis
-                          éteins et rallume la manette.
+                          La liste des applications autorisées contient{" "}
+                          {hidhide.invalid_entries} entrée(s) invalide(s) ou en
+                          double : elles peuvent empêcher HidHide Configuration
+                          Client de s’ouvrir. Le bouton ci-dessous les retire
+                          aussi.
                         </p>
+                      ) : null}
+                      {hidhide.inverse ? (
+                        <>
+                          <p>
+                            La liste HidHide est inversée : retire PulsePS4 de la
+                            liste des applications autorisées dans HidHide
+                            Configuration Client (onglet Applications), puis
+                            éteins et rallume la manette.
+                          </p>
+                          {hidhide.invalid_entries > 0 ? (
+                            <div className="flex flex-wrap items-center gap-[calc(10*var(--u))]">
+                              <button
+                                type="button"
+                                data-diag-action="hidhide-allow"
+                                onClick={() => void allowHidHide()}
+                                disabled={allowing}
+                                className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                              >
+                                Réparer la liste HidHide
+                              </button>
+                              {allowing ? (
+                                <span className="text-rose-100/80">
+                                  Réparation en cours…
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </>
                       ) : (
                         <>
                           <p>
@@ -681,6 +715,35 @@ export function GamepadDiagnostics() {
                           </div>
                         </>
                       )}
+                    </div>
+                  ) : hidhide.invalid_entries > 0 ? (
+                    <div
+                      role="alert"
+                      className="space-y-[calc(8*var(--u))] rounded-[calc(8*var(--u))] border border-amber-400/35 bg-amber-400/[0.08] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-amber-100"
+                    >
+                      <p>
+                        La liste des applications autorisées de HidHide contient{" "}
+                        {hidhide.invalid_entries} entrée(s) invalide(s) ou en
+                        double : elles peuvent empêcher HidHide Configuration
+                        Client de s’ouvrir. PulsePS4 peut les retirer sans
+                        ouvrir ce programme.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-[calc(10*var(--u))]">
+                        <button
+                          type="button"
+                          data-diag-action="hidhide-allow"
+                          onClick={() => void allowHidHide()}
+                          disabled={allowing}
+                          className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                        >
+                          Réparer la liste HidHide
+                        </button>
+                        {allowing ? (
+                          <span className="text-amber-100/80">
+                            Réparation en cours…
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   ) : (
                     <p className="text-white/55">
