@@ -3971,6 +3971,7 @@ pub fn run() {
             ds4::native_gamepad_set_active,
             ds4::ds4_diagnostic,
             ds4::ds4_diagnostic_save,
+            ds4::hidhide_allow_self,
             trophies::get_game_trophies,
             sync_game_trophies
         ])

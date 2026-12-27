@@ -119,7 +119,9 @@ function focusAction(index: number): void {
   const buttons = actionElements();
   if (buttons.length === 0) return;
   const next = ((index % buttons.length) + buttons.length) % buttons.length;
-  buttons[next]?.focus({ preventScroll: true });
+  // Sans preventScroll : un bouton placé plus bas dans la zone défilante
+  // (bouton HidHide) revient à l'écran quand Tab ou la croix l'atteint.
+  buttons[next]?.focus();
 }
 
 function hex(value: number | null | undefined, digits = 2): string {
@@ -207,6 +209,11 @@ export function GamepadDiagnostics() {
   const [readError, setReadError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [allowing, setAllowing] = useState(false);
+  const [allowNotice, setAllowNotice] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -256,6 +263,8 @@ export function GamepadDiagnostics() {
     if (!open) return;
     setMessage(null);
     setSavedPath(null);
+    setAllowing(false);
+    setAllowNotice(null);
     closeButtonRef.current?.focus({ preventScroll: true });
   }, [open]);
 
@@ -411,6 +420,31 @@ export function GamepadDiagnostics() {
     }
   };
 
+  // Bouton « Autoriser PulsePS4 dans HidHide » : le backend ajoute
+  // pulseps4.exe à la liste blanche du pilote via son API.
+  const allowHidHide = async () => {
+    if (allowing) return;
+    setAllowing(true);
+    setAllowNotice(null);
+    try {
+      const info = await invoke<HidHideInfo>("hidhide_allow_self");
+      setReport((previous) =>
+        previous ? { ...previous, hidhide: info } : previous,
+      );
+      setAllowNotice({
+        tone: "ok",
+        text: "PulsePS4 est autorisé dans HidHide. La manette devrait être lue dans quelques secondes. Sinon, éteins-la et rallume-la, ferme DS4Windows, puis relance PulsePS4.",
+      });
+    } catch (cause) {
+      setAllowNotice({
+        tone: "error",
+        text: `Autorisation impossible : ${String(cause)}`,
+      });
+    } finally {
+      setAllowing(false);
+    }
+  };
+
   if (!open) return null;
 
   const candidates = report?.candidates ?? [];
@@ -513,7 +547,7 @@ export function GamepadDiagnostics() {
                 >
                   Windows voit la manette mais refuse de l’ouvrir ({openFailureDetail}).{" "}
                   {hidhideBlocks
-                    ? "HidHide la masque à PulsePS4 : la solution est dans la section HidHide."
+                    ? "HidHide la masque à PulsePS4 : utilise le bouton « Autoriser PulsePS4 dans HidHide » dans la section HidHide."
                     : hidhide
                       ? "Voir les sections HidHide et « Programmes » ci-dessous."
                       : "Un autre programme la garde : voir la section suivante."}
@@ -601,23 +635,70 @@ export function GamepadDiagnostics() {
                     </span>
                   </Row>
                   {hidhide.blocking ? (
-                    <p
+                    <div
                       role="alert"
-                      className="rounded-[calc(8*var(--u))] border border-rose-400/35 bg-rose-400/[0.08] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-rose-100"
+                      className="space-y-[calc(8*var(--u))] rounded-[calc(8*var(--u))] border border-rose-400/35 bg-rose-400/[0.08] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-rose-100"
                     >
-                      HidHide masque la manette à PulsePS4 : c’est pour cela que
-                      Windows refuse l’accès. Ouvre HidHide Configuration Client,
-                      onglet Applications, clique sur « + », puis choisis le
-                      fichier pulseps4.exe indiqué ci-dessus. Ou, dans l’onglet
-                      Devices, décoche « Enable device hiding ». Referme HidHide
-                      Configuration Client, puis éteins et rallume la manette :
-                      la lecture reprend ensuite toute seule.
-                    </p>
+                      <p>
+                        HidHide masque la manette à PulsePS4 : c’est pour cela
+                        que Windows refuse l’accès.
+                      </p>
+                      {hidhide.inverse ? (
+                        <p>
+                          La liste HidHide est inversée : retire PulsePS4 de la
+                          liste des applications autorisées dans HidHide
+                          Configuration Client (onglet Applications), puis
+                          éteins et rallume la manette.
+                        </p>
+                      ) : (
+                        <>
+                          <p>
+                            Clique sur « Autoriser PulsePS4 dans HidHide » :
+                            PulsePS4 s’ajoute tout seul à la liste des
+                            applications autorisées, sans ouvrir HidHide
+                            Configuration Client. Sinon, ouvre ce programme,
+                            onglet Applications, clique sur « + », puis choisis
+                            le fichier pulseps4.exe indiqué ci-dessus (ou, dans
+                            l’onglet Devices, décoche « Enable device hiding »),
+                            puis referme-le. Éteins et rallume la manette : la
+                            lecture reprend ensuite toute seule.
+                          </p>
+                          <div className="flex flex-wrap items-center gap-[calc(10*var(--u))]">
+                            <button
+                              type="button"
+                              data-diag-action="hidhide-allow"
+                              onClick={() => void allowHidHide()}
+                              disabled={allowing}
+                              className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                            >
+                              Autoriser PulsePS4 dans HidHide
+                            </button>
+                            {allowing ? (
+                              <span className="text-rose-100/80">
+                                Autorisation en cours…
+                              </span>
+                            ) : null}
+                          </div>
+                        </>
+                      )}
+                    </div>
                   ) : (
                     <p className="text-white/55">
                       HidHide ne bloque pas PulsePS4.
                     </p>
                   )}
+                  {allowNotice ? (
+                    <p
+                      role={allowNotice.tone === "error" ? "alert" : "status"}
+                      className={
+                        allowNotice.tone === "error"
+                          ? "text-rose-200"
+                          : "text-emerald-200"
+                      }
+                    >
+                      {allowNotice.text}
+                    </p>
+                  ) : null}
                 </>
               ) : (
                 <>

@@ -92,6 +92,14 @@ pub fn ds4_diagnostic() -> Ds4Diagnostic {
     diagnostic()
 }
 
+/// Bouton « Autoriser PulsePS4 dans HidHide » de l'écran F8 : ajoute
+/// pulseps4.exe à la liste blanche du pilote via son API, puis renvoie
+/// l'état HidHide relu.
+#[tauri::command]
+pub fn hidhide_allow_self() -> Result<crate::hidhide::HidHideInfo, String> {
+    crate::hidhide::allow_self()
+}
+
 #[cfg(target_os = "windows")]
 fn diagnostic() -> Ds4Diagnostic {
     reader::diagnostic()

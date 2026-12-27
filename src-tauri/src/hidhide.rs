@@ -1,8 +1,9 @@
 /* HidHide : état du pilote de masquage livré avec DS4Windows, lu pour
-   l'écran de diagnostic. Le registre de configuration n'est pas lisible
-   (ACL restrictive voulue) : on interroge le pilote par son périphérique de
-   contrôle \\.\HidHide, ouvert le moins longtemps possible (il est exclusif :
-   le client de configuration et PulsePS4 ne peuvent pas le tenir ensemble). */
+   l'écran de diagnostic, et ajout de PulsePS4 à la liste blanche. Le registre
+   de configuration n'est pas lisible (ACL restrictive voulue) : on interroge
+   le pilote par son périphérique de contrôle \\.\HidHide, ouvert le moins
+   longtemps possible (il est exclusif : le client de configuration et
+   PulsePS4 ne peuvent pas le tenir ensemble). */
 
 /// État de HidHide vu par PulsePS4 (écran F8).
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -42,6 +43,19 @@ pub fn status() -> Option<HidHideInfo> {
 #[cfg(not(target_os = "windows"))]
 pub fn status() -> Option<HidHideInfo> {
     None
+}
+
+/// Ajoute PulsePS4 à la liste des applications autorisées de HidHide via
+/// l'API du pilote (IOCTL_SET_WHITELIST), sans passer par HidHide
+/// Configuration Client. Renvoie l'état HidHide relu après l'ajout.
+#[cfg(target_os = "windows")]
+pub fn allow_self() -> Result<HidHideInfo, String> {
+    imp::allow_self()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn allow_self() -> Result<HidHideInfo, String> {
+    Err("HidHide n’est pas disponible sur cet OS.".to_string())
 }
 
 /// Découpe une liste MULTI_SZ (chaînes UTF-16 terminées par deux zéros).
@@ -107,6 +121,15 @@ pub fn image_name_matches(entry: &str, exe_dos: &str, exe_nt: Option<&str>) -> b
     !exe_dos.trim().is_empty() && entry == normalized_image_name(exe_dos)
 }
 
+/// Vrai si une entrée de la liste blanche est exactement le nom d'image NT
+/// donné, sans tenir compte de la casse : c'est la seule forme que le pilote
+/// HidHide compare au nom d'image du processus.
+#[cfg(any(target_os = "windows", test))]
+pub fn nt_image_matches(entry: &str, exe_nt: &str) -> bool {
+    let entry = normalized_image_name(entry);
+    !entry.is_empty() && entry == normalized_image_name(exe_nt)
+}
+
 /// Vrai si un chemin d'instance de périphérique (liste des appareils masqués
 /// par HidHide) désigne un appareil Sony : `VID_054C` en USB, `VID&0002054C`
 /// en Bluetooth.
@@ -135,11 +158,55 @@ pub fn file_label(path: &str) -> String {
         .to_string()
 }
 
+/// Liste d'applications autorisées complétée avec PulsePS4 : les entrées
+/// existantes sont conservées dans l'ordre, PulsePS4 est ajouté en nom d'image
+/// NT s'il n'y figure pas déjà sous cette forme. Une entrée DOS qui
+/// désignerait PulsePS4 ne suffit pas : le pilote ne compare que le nom NT.
+#[cfg(any(target_os = "windows", test))]
+pub fn whitelist_with_self(existing: &[String], exe_nt: &str) -> Vec<String> {
+    let mut entries = existing.to_vec();
+    if !entries.iter().any(|entry| nt_image_matches(entry, exe_nt)) {
+        entries.push(exe_nt.to_string());
+    }
+    entries
+}
+
+/// Encode une liste de chaînes en MULTI_SZ UTF-16 : chaque entrée suivie d'un
+/// zéro, puis un zéro final (liste vide : deux zéros).
+#[cfg(any(target_os = "windows", test))]
+pub fn build_multi_string(entries: &[String]) -> Vec<u16> {
+    if entries.is_empty() {
+        return vec![0, 0];
+    }
+    let mut words = Vec::new();
+    for entry in entries {
+        words.extend(entry.encode_utf16());
+        words.push(0);
+    }
+    words.push(0);
+    words
+}
+
+/// Message affiché quand le pilote refuse la nouvelle liste blanche : c'est un
+/// refus du pilote, pas un client de configuration ouvert.
+#[cfg(any(target_os = "windows", test))]
+pub fn set_whitelist_error(code: u32) -> String {
+    let reason = if code == 5 {
+        "accès refusé".to_string()
+    } else {
+        format!("code {code}")
+    };
+    format!(
+        "HidHide a refusé la modification ({reason}) : ajoute pulseps4.exe à la main dans HidHide Configuration Client."
+    )
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{
-        file_label, image_name_matches, instance_is_sony, is_blocking, nt_path_from_dos,
-        parse_multi_string, HidHideInfo,
+        build_multi_string, file_label, image_name_matches, instance_is_sony, is_blocking,
+        nt_image_matches, nt_path_from_dos, parse_multi_string, set_whitelist_error,
+        whitelist_with_self, HidHideInfo,
     };
     use std::ptr;
     use std::sync::Mutex;
@@ -156,6 +223,7 @@ mod imp {
     const CONTROL_DEVICE: &str = "\\\\.\\HidHide";
     // CTL_CODE(0x8001, fonction, METHOD_BUFFERED, FILE_READ_DATA).
     const IOCTL_GET_WHITELIST: u32 = 0x8001_6000;
+    const IOCTL_SET_WHITELIST: u32 = 0x8001_6004;
     const IOCTL_GET_BLACKLIST: u32 = 0x8001_6008;
     const IOCTL_GET_ACTIVE: u32 = 0x8001_6010;
     const IOCTL_GET_WLINVERSE: u32 = 0x8001_6018;
@@ -170,34 +238,69 @@ mod imp {
     const CACHE_TTL: Duration = Duration::from_secs(3);
 
     static CACHE: Mutex<Option<(Instant, Option<HidHideInfo>)>> = Mutex::new(None);
+    /// Sérialise les ouvertures du périphérique de contrôle (exclusif) entre
+    /// le fil de diagnostic et le bouton d'autorisation de PulsePS4.
+    static DEVICE_LOCK: Mutex<()> = Mutex::new(());
+
+    const BUSY_MESSAGE: &str =
+        "HidHide Configuration Client est ouvert : ferme-le, puis réessaie.";
 
     pub(super) fn status() -> Option<HidHideInfo> {
         {
-            let guard = match CACHE.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let guard = lock_cache();
             if let Some((at, cached)) = guard.as_ref() {
                 if at.elapsed() < CACHE_TTL {
                     return cached.clone();
                 }
             }
         }
+        fresh_status()
+    }
+
+    /// Relit l'état du pilote et remplace le cache (le bouton « Autoriser
+    /// PulsePS4 dans HidHide » s'en sert pour que l'écran voie la suite tout
+    /// de suite).
+    fn fresh_status() -> Option<HidHideInfo> {
         let fresh = read_status();
-        let mut guard = match CACHE.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = Some((Instant::now(), fresh.clone()));
+        *lock_cache() = Some((Instant::now(), fresh.clone()));
         fresh
     }
 
-    fn read_status() -> Option<HidHideInfo> {
-        let exe_path = std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+    fn lock_cache() -> std::sync::MutexGuard<'static, Option<(Instant, Option<HidHideInfo>)>> {
+        match CACHE.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_device() -> std::sync::MutexGuard<'static, ()> {
+        match DEVICE_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Périphérique de contrôle refermé à la sortie de portée.
+    struct ControlHandle(HANDLE);
+
+    impl Drop for ControlHandle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    enum OpenFailure {
+        /// Périphérique déjà tenu par un autre programme (HidHide
+        /// Configuration Client, généralement).
+        Busy,
+        /// Périphérique absent ou pilote arrêté.
+        Missing,
+    }
+
+    /// Ouvre brièvement le périphérique de contrôle (exclusif). Un refus
+    /// d'accès (code 5) signifie qu'un autre programme le tient.
+    fn open_control() -> Result<HANDLE, OpenFailure> {
         let path: Vec<u16> = CONTROL_DEVICE.encode_utf16().chain(Some(0)).collect();
-        // Ouverture brève : le périphérique de contrôle est exclusif.
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
@@ -211,27 +314,43 @@ mod imp {
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             let error = unsafe { GetLastError() };
-            // Périphérique absent ou pilote arrêté : HidHide ne filtre rien.
-            if error != ERROR_ACCESS_DENIED {
-                return None;
-            }
+            return Err(if error == ERROR_ACCESS_DENIED {
+                OpenFailure::Busy
+            } else {
+                OpenFailure::Missing
+            });
+        }
+        Ok(handle)
+    }
+
+    fn read_status() -> Option<HidHideInfo> {
+        let exe_path = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let _serial = lock_device();
+        let control = match open_control() {
+            Ok(handle) => ControlHandle(handle),
             // Périphérique exclusif déjà tenu par un autre programme
             // (HidHide Configuration Client) : le pilote est là, réglages
             // momentanément illisibles.
-            return Some(HidHideInfo {
-                loaded: true,
-                busy: true,
-                exe_path,
-                ..HidHideInfo::default()
-            });
-        }
+            Err(OpenFailure::Busy) => {
+                return Some(HidHideInfo {
+                    loaded: true,
+                    busy: true,
+                    exe_path,
+                    ..HidHideInfo::default()
+                });
+            }
+            // Périphérique absent ou pilote arrêté : HidHide ne filtre rien.
+            Err(OpenFailure::Missing) => return None,
+        };
+        let handle = control.0;
         let active = ioctl_bool(handle, IOCTL_GET_ACTIVE);
         // IOCTL_GET_WLINVERSE n'existe que sur les versions récentes : son
         // absence signifie « liste normale ».
         let inverse = ioctl_bool(handle, IOCTL_GET_WLINVERSE).unwrap_or(false);
         let whitelist = ioctl_list(handle, IOCTL_GET_WHITELIST);
         let blacklist = ioctl_list(handle, IOCTL_GET_BLACKLIST);
-        unsafe { CloseHandle(handle) };
         let (Some(active), Some(whitelist), Some(blacklist)) = (active, whitelist, blacklist)
         else {
             return Some(HidHideInfo {
@@ -241,9 +360,15 @@ mod imp {
             });
         };
         let nt_exe = nt_image_name(&exe_path);
-        let self_whitelisted = whitelist
-            .iter()
-            .any(|entry| image_name_matches(entry, &exe_path, nt_exe.as_deref()));
+        // Le pilote compare le nom d'image NT du processus : une entrée DOS ne
+        // l'autorise pas. Le chemin DOS n'est accepté que si le nom NT n'a pas
+        // pu être calculé.
+        let self_whitelisted = match nt_exe.as_deref() {
+            Some(nt) => whitelist.iter().any(|entry| nt_image_matches(entry, nt)),
+            None => whitelist
+                .iter()
+                .any(|entry| image_name_matches(entry, &exe_path, None)),
+        };
         let hides_ds4 = blacklist.iter().any(|entry| instance_is_sony(entry));
         let blocking = is_blocking(active, inverse, self_whitelisted, hides_ds4);
         Some(HidHideInfo {
@@ -259,6 +384,76 @@ mod imp {
             exe_path,
             blocking,
         })
+    }
+
+    /// Ajoute PulsePS4 à la liste blanche du pilote, puis relit l'état pour
+    /// confirmer que HidHide ne bloque plus la manette.
+    pub(super) fn allow_self() -> Result<HidHideInfo, String> {
+        write_allow_self()?;
+        let fresh = fresh_status();
+        match fresh {
+            Some(info) if info.readable && !info.blocking => Ok(info),
+            Some(info) if info.busy => Err(BUSY_MESSAGE.to_string()),
+            Some(info) if info.readable => Err("HidHide n’a pas pris en compte l’autorisation : ajoute PulsePS4 à la main dans HidHide Configuration Client.".to_string()),
+            _ => Err("HidHide n’a pas répondu après l’autorisation.".to_string()),
+        }
+    }
+
+    /// Lit la liste blanche, y ajoute le nom d'image NT de PulsePS4 en gardant
+    /// les entrées existantes, puis écrit la nouvelle liste dans le pilote.
+    fn write_allow_self() -> Result<(), String> {
+        let exe_path = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let Some(nt_exe) = nt_image_name(&exe_path) else {
+            return Err("PulsePS4 n’est pas installé sur un disque local : ajoute-le à la main dans HidHide Configuration Client.".to_string());
+        };
+        let _serial = lock_device();
+        let raw = match open_control() {
+            Ok(handle) => handle,
+            Err(OpenFailure::Busy) => return Err(BUSY_MESSAGE.to_string()),
+            Err(OpenFailure::Missing) => {
+                return Err("HidHide n’est pas installé ou ne répond pas.".to_string())
+            }
+        };
+        let handle = ControlHandle(raw);
+        // Liste inversée : y figurer bloquerait PulsePS4 au lieu de l'autoriser.
+        if ioctl_bool(raw, IOCTL_GET_WLINVERSE).unwrap_or(false) {
+            return Err("La liste HidHide est inversée : retire PulsePS4 de la liste des applications autorisées dans HidHide Configuration Client.".to_string());
+        }
+        let Some(current) = ioctl_list(raw, IOCTL_GET_WHITELIST) else {
+            return Err(
+                "Impossible de lire la liste des applications autorisées de HidHide."
+                    .to_string(),
+            );
+        };
+        let next = whitelist_with_self(&current, &nt_exe);
+        if next == current {
+            return Ok(());
+        }
+        let words = build_multi_string(&next);
+        let bytes = u32::try_from(words.len() * 2)
+            .map_err(|_| "Liste des applications autorisées de HidHide trop grande.".to_string())?;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                raw,
+                IOCTL_SET_WHITELIST,
+                words.as_ptr() as *mut _,
+                bytes,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = unsafe { GetLastError() };
+            return Err(set_whitelist_error(error));
+        }
+        // Referme le périphérique avant la relecture de l'état.
+        drop(handle);
+        Ok(())
     }
 
     fn ioctl_bool(handle: HANDLE, code: u32) -> Option<bool> {
@@ -363,8 +558,9 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_label, image_name_matches, instance_is_sony, is_blocking, nt_path_from_dos,
-        parse_multi_string,
+        build_multi_string, file_label, image_name_matches, instance_is_sony, is_blocking,
+        nt_image_matches, nt_path_from_dos, parse_multi_string, set_whitelist_error,
+        whitelist_with_self,
     };
 
     #[test]
@@ -461,5 +657,50 @@ mod tests {
         // Liste inversée : seules les applications listées sont bloquées.
         assert!(is_blocking(true, true, true, true));
         assert!(!is_blocking(true, true, false, true));
+    }
+
+    #[test]
+    fn whitelist_keeps_entries_and_adds_pulseps4_once() {
+        let dos = r"C:\Program Files\PulsePS4\pulseps4.exe";
+        let nt = r"\Device\HarddiskVolume3\Program Files\PulsePS4\pulseps4.exe";
+        let existing = vec![r"\Device\HarddiskVolume3\DS4Windows\DS4Windows.exe".to_string()];
+        // PulsePS4 est ajouté en nom d'image NT, après les entrées existantes.
+        let next = whitelist_with_self(&existing, nt);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0], existing[0]);
+        assert_eq!(next[1], nt);
+        // Déjà autorisé en nom NT (casse différente) : aucun doublon.
+        let already = vec![
+            existing[0].clone(),
+            r"\DEVICE\HARDDISKVOLUME3\PROGRAM FILES\PULSEPS4\PULSEPS4.EXE".to_string(),
+        ];
+        assert!(nt_image_matches(
+            r"\DEVICE\HARDDISKVOLUME3\PROGRAM FILES\PULSEPS4\PULSEPS4.EXE",
+            nt
+        ));
+        assert_eq!(whitelist_with_self(&already, nt), already);
+        // Une entrée DOS ne suffit pas : le pilote ne compare que le nom NT.
+        assert!(!nt_image_matches(dos, nt));
+        let dos_entry = vec![dos.to_string()];
+        assert_eq!(
+            whitelist_with_self(&dos_entry, nt),
+            vec![dos.to_string(), nt.to_string()]
+        );
+        // Liste vide : PulsePS4 seul.
+        assert_eq!(whitelist_with_self(&[], nt), vec![nt.to_string()]);
+        // Encodage MULTI_SZ : chaque entrée suivie d'un zéro, puis un zéro final.
+        let words = build_multi_string(&next);
+        assert_eq!(&words[words.len() - 2..], &[0, 0]);
+        assert_eq!(parse_multi_string(&words, words.len()), next);
+        assert_eq!(build_multi_string(&[]), vec![0, 0]);
+        // Chemin non ASCII (dossier utilisateur accentué) : aller-retour intact.
+        let accented =
+            vec![r"\Device\HarddiskVolume3\Utilisateurs\Élodie\pulseps4.exe".to_string()];
+        let words = build_multi_string(&accented);
+        assert_eq!(parse_multi_string(&words, words.len()), accented);
+        // Un refus du pilote n'est jamais annoncé comme un client ouvert.
+        assert!(set_whitelist_error(5).contains("accès refusé"));
+        assert!(set_whitelist_error(5).contains("HidHide Configuration Client"));
+        assert!(set_whitelist_error(87).contains("code 87"));
     }
 }

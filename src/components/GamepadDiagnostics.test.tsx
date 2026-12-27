@@ -15,6 +15,43 @@ const BT_PATH =
   "\\\\?\\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#8&12e42c53&4&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
 const SAVED_PATH = "C:\\Users\\test\\manette-diagnostic.json";
 
+const BLOCKING_HIDHIDE = {
+  loaded: true,
+  readable: true,
+  busy: false,
+  active: true,
+  inverse: false,
+  self_whitelisted: false,
+  whitelisted_apps: ["DS4Windows.exe"],
+  hidden_devices: 1,
+  hides_ds4: true,
+  exe_path: "C:\\Program Files\\PulsePS4\\pulseps4.exe",
+  blocking: true,
+};
+
+// Diagnostic d'une manette vue par Windows mais refusée (code 5).
+function blockedDiagnostic(hidhide: Record<string, unknown>) {
+  return {
+    ...DIAGNOSTIC,
+    phase: "recherche",
+    error:
+      "ouverture impossible : code 5 (accès refusé : HidHide ou un autre programme garde la manette)",
+    candidates: [
+      {
+        ...DIAGNOSTIC.candidates[0],
+        status: "ouverture impossible : code 5 (accès refusé)",
+      },
+    ],
+    device_id: "",
+    device_path: "",
+    device_bluetooth: false,
+    last_report_buttons: [],
+    battery: null,
+    emitted_states: 0,
+    hidhide,
+  };
+}
+
 const DIAGNOSTIC = {
   supported: true,
   active: true,
@@ -278,6 +315,118 @@ describe("GamepadDiagnostics", () => {
     expect(
       screen.getByText(/Tant que HidHide masque la manette/),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Autoriser PulsePS4 dans HidHide" }),
+    ).toBeInTheDocument();
+  });
+
+  it("ajoute PulsePS4 à la liste blanche HidHide avec le bouton, au clavier", async () => {
+    let allowed = false;
+    const allowedHidhide = {
+      ...BLOCKING_HIDHIDE,
+      self_whitelisted: true,
+      whitelisted_apps: ["DS4Windows.exe", "pulseps4.exe"],
+      blocking: false,
+    };
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve(
+          blockedDiagnostic(allowed ? allowedHidhide : BLOCKING_HIDHIDE),
+        );
+      }
+      if (command === "hidhide_allow_self") {
+        allowed = true;
+        return Promise.resolve(allowedHidhide);
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    const allow = await screen.findByRole("button", {
+      name: "Autoriser PulsePS4 dans HidHide",
+    });
+    // Focus initial sur Fermer : Tab atteint le bouton d'autorisation.
+    expect(screen.getByRole("button", { name: "Fermer" })).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(allow).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter" });
+
+    expect(
+      await screen.findByText(/PulsePS4 est autorisé dans HidHide/),
+    ).toBeInTheDocument();
+    expect(
+      mocks.invoke.mock.calls.filter(
+        ([command]) => command === "hidhide_allow_self",
+      ),
+    ).toHaveLength(1);
+    expect(
+      await screen.findByText("HidHide ne bloque pas PulsePS4."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Autoriser PulsePS4 dans HidHide",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("explique l'échec du bouton HidHide et garde les instructions manuelles", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve(blockedDiagnostic(BLOCKING_HIDHIDE));
+      }
+      if (command === "hidhide_allow_self") {
+        return Promise.reject(
+          "HidHide Configuration Client est ouvert : ferme-le, puis réessaie.",
+        );
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Autoriser PulsePS4 dans HidHide",
+      }),
+    );
+    expect(
+      await screen.findByText(
+        /Autorisation impossible : HidHide Configuration Client est ouvert/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Autoriser PulsePS4 dans HidHide" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Ouvre HidHide Configuration Client|ouvre ce programme/),
+    ).toBeInTheDocument();
+  });
+
+  it("ne propose pas le bouton quand la liste HidHide est inversée", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve(
+          blockedDiagnostic({
+            ...BLOCKING_HIDHIDE,
+            inverse: true,
+            self_whitelisted: true,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/La liste HidHide est inversée/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Autoriser PulsePS4 dans HidHide",
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("signale HidHide Configuration Client ouvert sans affirmer que HidHide ne bloque pas", async () => {
