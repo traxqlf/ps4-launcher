@@ -58,6 +58,8 @@ const DIAGNOSTIC = {
   last_report_age_ms: 45,
   emitted_states: 7,
   battery: 70,
+  suspects: [],
+  hidhide: null,
 };
 
 beforeEach(() => {
@@ -201,6 +203,168 @@ describe("GamepadDiagnostics", () => {
     expect(saved.diagnostic.device_id).toBe(DEVICE_ID);
     expect(typeof saved.version).toBe("string");
     expect(saved.interface.suspended).toBe(false);
+  });
+
+  it("montre HidHide et les programmes qui gardent la manette quand l'ouverture est refusée", async () => {
+    const failure =
+      "ouverture impossible : code 5 (accès refusé : HidHide ou un autre programme garde la manette)";
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve({
+          ...DIAGNOSTIC,
+          active: false,
+          running: false,
+          phase: "arrêté",
+          error: failure,
+          candidates: [
+            {
+              ...DIAGNOSTIC.candidates[0],
+              product: "",
+              usage_page: null,
+              usage: null,
+              input_report_len: null,
+              output_report_len: null,
+              feature_report_len: null,
+              status: failure,
+            },
+          ],
+          device_id: "",
+          device_path: "",
+          device_bluetooth: false,
+          last_report_buttons: [],
+          battery: null,
+          emitted_states: 0,
+          suspects: [
+            {
+              name: "DS4Windows.exe",
+              pid: 4321,
+              label: "DS4Windows",
+              hint: "Garde la manette en exclusif.",
+              priority: 0,
+            },
+          ],
+          hidhide: {
+            loaded: true,
+            readable: true,
+            busy: false,
+            active: true,
+            inverse: false,
+            self_whitelisted: false,
+            whitelisted_apps: ["DS4Windows.exe"],
+            hidden_devices: 1,
+            hides_ds4: true,
+            exe_path: "C:\\Program Files\\PulsePS4\\pulseps4.exe",
+            blocking: true,
+          },
+        });
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/HidHide masque la manette à PulsePS4/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Windows voit la manette mais refuse de l’ouvrir \(code 5/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/dont un appareil Sony/)).toBeInTheDocument();
+    expect(
+      screen.getByText("C:\\Program Files\\PulsePS4\\pulseps4.exe"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/DS4Windows\.exe · PID 4321/)).toBeInTheDocument();
+    expect(screen.getByText(/Garde la manette en exclusif\./)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Tant que HidHide masque la manette/),
+    ).toBeInTheDocument();
+  });
+
+  it("signale HidHide Configuration Client ouvert sans affirmer que HidHide ne bloque pas", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve({
+          ...DIAGNOSTIC,
+          phase: "recherche",
+          error: "ouverture impossible : code 5 (accès refusé)",
+          candidates: [
+            {
+              ...DIAGNOSTIC.candidates[0],
+              status: "ouverture impossible : code 5 (accès refusé)",
+            },
+          ],
+          device_id: "",
+          device_path: "",
+          device_bluetooth: false,
+          last_report_buttons: [],
+          battery: null,
+          emitted_states: 0,
+          hidhide: {
+            loaded: true,
+            readable: false,
+            busy: true,
+            active: false,
+            inverse: false,
+            self_whitelisted: false,
+            whitelisted_apps: [],
+            hidden_devices: 0,
+            hides_ds4: false,
+            exe_path: "C:\\Program Files\\PulsePS4\\pulseps4.exe",
+            blocking: false,
+          },
+        });
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/HidHide Configuration Client est ouvert/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/HidHide ne bloque pas PulsePS4/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/HidHide masque la manette à PulsePS4/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("explique l'accès refusé sans HidHide quand aucun logiciel connu ne tourne", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") {
+        return Promise.resolve({
+          ...DIAGNOSTIC,
+          phase: "recherche",
+          error: "ouverture impossible : code 5 (accès refusé)",
+          candidates: [
+            {
+              ...DIAGNOSTIC.candidates[0],
+              status: "ouverture impossible : code 5 (accès refusé)",
+            },
+          ],
+          device_id: "",
+          device_path: "",
+          device_bluetooth: false,
+          last_report_buttons: [],
+          battery: null,
+          emitted_states: 0,
+        });
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/Un autre programme la garde/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Aucun logiciel de manette connu n’est lancé\. Ferme les jeux/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/HidHide masque la manette/),
+    ).not.toBeInTheDocument();
   });
 
   it("se ferme avec Échap puis avec le bouton Fermer", async () => {

@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { setGlobalGamepadLock } from "../hooks/useGamepad";
+import { isGamepadSuspended, setGlobalGamepadLock } from "../hooks/useGamepad";
 import {
   getNativeGamepadDiagnostics,
   readAllGamepads,
@@ -27,6 +27,28 @@ interface Ds4InterfaceInfo {
   feature_report_len: number | null;
   bluetooth: boolean;
   status: string;
+}
+
+interface BlockerProgram {
+  name: string;
+  pid: number;
+  label: string;
+  hint: string;
+  priority: number;
+}
+
+interface HidHideInfo {
+  loaded: boolean;
+  readable: boolean;
+  busy: boolean;
+  active: boolean;
+  inverse: boolean;
+  self_whitelisted: boolean;
+  whitelisted_apps: string[];
+  hidden_devices: number;
+  hides_ds4: boolean;
+  exe_path: string;
+  blocking: boolean;
 }
 
 interface Ds4Diagnostic {
@@ -58,6 +80,8 @@ interface Ds4Diagnostic {
   last_report_age_ms: number | null;
   emitted_states: number;
   battery: number | null;
+  suspects: BlockerProgram[];
+  hidhide: HidHideInfo | null;
 }
 
 const BUTTON_NAMES = [
@@ -258,6 +282,8 @@ export function GamepadDiagnostics() {
     };
     void refresh();
     const timer = window.setInterval(() => {
+      // Fenêtre en arrière-plan : rien ne tourne, ni lecture ni navigation.
+      if (isGamepadSuspended()) return;
       void refresh();
       let confirm = false;
       let back = false;
@@ -389,6 +415,13 @@ export function GamepadDiagnostics() {
 
   const candidates = report?.candidates ?? [];
   const selected = report?.device_id ? report : null;
+  const suspects = report?.suspects ?? [];
+  const hidhide = report?.hidhide ?? null;
+  const hidhideBlocks = hidhide?.readable === true && hidhide.blocking === true;
+  const openFailure = candidates.find((info) => info.status.startsWith("ouverture")) ?? null;
+  const openFailureDetail = openFailure
+    ? openFailure.status.replace(/^ouverture (?:en lecture )?impossible\s*:\s*/, "")
+    : "";
 
   return (
     <div
@@ -473,6 +506,19 @@ export function GamepadDiagnostics() {
                 interface(s) Sony (VID 054c)
                 {report.scanning ? " · scan en cours…" : ""}
               </p>
+              {openFailure ? (
+                <p
+                  role="alert"
+                  className="rounded-[calc(8*var(--u))] border border-rose-400/35 bg-rose-400/[0.08] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-rose-100"
+                >
+                  Windows voit la manette mais refuse de l’ouvrir ({openFailureDetail}).{" "}
+                  {hidhideBlocks
+                    ? "HidHide la masque à PulsePS4 : la solution est dans la section HidHide."
+                    : hidhide
+                      ? "Voir les sections HidHide et « Programmes » ci-dessous."
+                      : "Un autre programme la garde : voir la section suivante."}
+                </p>
+              ) : null}
               {candidates.length === 0 ? (
                 report.scanning ? (
                   <p className="rounded-[calc(8*var(--u))] border border-white/15 bg-white/5 px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-white/70">
@@ -524,6 +570,104 @@ export function GamepadDiagnostics() {
                     </p>
                   </div>
                 ))
+              )}
+            </Section>
+          ) : null}
+
+          {hidhide ? (
+            <Section title="HidHide (masquage de la manette)">
+              {hidhide.readable ? (
+                <>
+                  <Row label="Pilote">
+                    installé · {hidhide.active ? "masquage actif" : "masquage désactivé"}
+                    {hidhide.inverse ? " · liste inversée" : ""}
+                  </Row>
+                  <Row label="Appareils masqués">
+                    {hidhide.hidden_devices}
+                    {hidhide.hides_ds4
+                      ? " · dont un appareil Sony (DualShock 4)"
+                      : ""}
+                  </Row>
+                  <Row label="Applications autorisées">
+                    {hidhide.whitelisted_apps.length}
+                    {hidhide.whitelisted_apps.length > 0
+                      ? ` · ${hidhide.whitelisted_apps.join(", ")}`
+                      : ""}
+                  </Row>
+                  <Row label="PulsePS4 autorisé">
+                    {yesNo(hidhide.self_whitelisted)}
+                    <span className="block break-all text-[max(10px,calc(11*var(--u)))] text-white/55">
+                      {hidhide.exe_path}
+                    </span>
+                  </Row>
+                  {hidhide.blocking ? (
+                    <p
+                      role="alert"
+                      className="rounded-[calc(8*var(--u))] border border-rose-400/35 bg-rose-400/[0.08] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-rose-100"
+                    >
+                      HidHide masque la manette à PulsePS4 : c’est pour cela que
+                      Windows refuse l’accès. Ouvre HidHide Configuration Client,
+                      onglet Applications, clique sur « + », puis choisis le
+                      fichier pulseps4.exe indiqué ci-dessus. Ou, dans l’onglet
+                      Devices, décoche « Enable device hiding ». Referme HidHide
+                      Configuration Client, puis éteins et rallume la manette :
+                      la lecture reprend ensuite toute seule.
+                    </p>
+                  ) : (
+                    <p className="text-white/55">
+                      HidHide ne bloque pas PulsePS4.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p className="rounded-[calc(8*var(--u))] border border-amber-400/25 bg-amber-400/[0.07] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-amber-100/90">
+                    {hidhide.busy
+                      ? "HidHide Configuration Client est ouvert : le pilote est occupé et ses réglages ne peuvent pas être lus pour l’instant. Ferme HidHide Configuration Client : ce panneau se met à jour tout seul."
+                      : "Les réglages de HidHide n’ont pas pu être lus pour l’instant. Le panneau réessaie dans quelques secondes."}
+                  </p>
+                  <Row label="PulsePS4">
+                    <span className="block break-all text-[max(10px,calc(11*var(--u)))] text-white/55">
+                      {hidhide.exe_path}
+                    </span>
+                  </Row>
+                </>
+              )}
+            </Section>
+          ) : null}
+
+          {report?.supported && (openFailure || suspects.length > 0) ? (
+            <Section title="Programmes qui peuvent garder la manette">
+              {suspects.length > 0 ? (
+                <>
+                  <p className="text-white/70">
+                    {hidhideBlocks
+                      ? "Tant que HidHide masque la manette, ces programmes ne sont pas la cause. Ferme-les quand même s’ils tournent :"
+                      : "Ferme ces programmes (icône de notification, clic droit puis Quitter) : la lecture reprend seule dès que la manette est libre."}
+                  </p>
+                  {suspects.map((program) => (
+                    <div
+                      key={`${program.label}-${program.pid}`}
+                      className="rounded-[calc(8*var(--u))] border border-white/10 bg-black/20 px-[calc(14*var(--u))] py-[calc(10*var(--u))]"
+                    >
+                      <div className="flex flex-wrap items-center gap-[calc(8*var(--u))]">
+                        <span className="font-medium">{program.label}</span>
+                        <Badge tone={program.priority === 0 ? "warn" : "neutral"}>
+                          {program.name} · PID {program.pid}
+                        </Badge>
+                      </div>
+                      <p className="mt-[calc(4*var(--u))] text-white/70">
+                        {program.hint}
+                      </p>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                <p className="rounded-[calc(8*var(--u))] border border-white/15 bg-white/5 px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-white/70">
+                  {hidhideBlocks
+                    ? "Aucun logiciel de manette connu n’est lancé. La cause est HidHide, ci-dessus."
+                    : "Aucun logiciel de manette connu n’est lancé. Ferme les jeux et les applications qui lisent la manette, redémarre le PC, puis ouvre PulsePS4 avant tout autre logiciel."}
+                </p>
               )}
             </Section>
           ) : null}
@@ -607,6 +751,7 @@ export function GamepadDiagnostics() {
                 <Row label="Manette native">
                   connectée : {yesNo(bridge.nativeConnected)} · veille :{" "}
                   {yesNo(bridge.suspended)}
+                  {bridge.suspended ? " (fenêtre en arrière-plan)" : ""}
                 </Row>
                 <Row label="Événements natifs">
                   {bridge.eventsReceived} reçu(s) · dernier :{" "}

@@ -11,8 +11,10 @@ use uuid::Uuid;
 
 use base64::Engine as _;
 
+mod blockers;
 mod detect;
 mod ds4;
+mod hidhide;
 mod themes;
 #[cfg(test)]
 mod tests;

@@ -21,6 +21,14 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.0.8",
+    highlights: [
+      "Diagnostic manette : PulsePS4 détecte HidHide (installé avec DS4Windows), qui peut bloquer la manette avec une erreur d'accès (code 5), et indique comment l'autoriser ou désactiver le masquage.",
+      "Le panneau F8 liste les programmes en cours qui gardent parfois la manette (DS4Windows, Steam, navigateurs, superposition NVIDIA…) et dit lequel fermer.",
+      "L'accès refusé à la manette s'affiche maintenant dans le résumé du diagnostic.",
+    ],
+  },
+  {
     version: "1.0.7",
     highlights: [
       "Nouvel écran de diagnostic manette : appuie sur F8 pour voir en direct ce que Windows expose, l'état de la lecture Bluetooth et les rapports reçus.",

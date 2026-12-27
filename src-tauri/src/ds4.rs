@@ -82,6 +82,8 @@ pub struct Ds4Diagnostic {
     pub last_report_age_ms: Option<u64>,
     pub emitted_states: u64,
     pub battery: Option<u8>,
+    pub suspects: Vec<crate::blockers::BlockerProgram>,
+    pub hidhide: Option<crate::hidhide::HidHideInfo>,
 }
 
 /// Diagnostic en direct de la lecture de la manette (écran F8).
@@ -99,6 +101,8 @@ fn diagnostic() -> Ds4Diagnostic {
 fn diagnostic() -> Ds4Diagnostic {
     Ds4Diagnostic {
         phase: "non pris en charge sur cet OS".to_string(),
+        suspects: crate::blockers::running(),
+        hidhide: crate::hidhide::status(),
         ..Ds4Diagnostic::default()
     }
 }
@@ -195,7 +199,7 @@ mod protocol {
         match code {
             2 | 1168 => "périphérique introuvable",
             3 => "chemin introuvable",
-            5 => "accès refusé (autre programme ou pilote qui garde la manette)",
+            5 => "accès refusé : HidHide ou un autre programme garde la manette",
             31 => "échec du pilote (liaison Bluetooth perdue)",
             32 => "déjà ouverte en exclusif par un autre programme",
             87 => "paramètre refusé par Windows (taille de rapport)",
@@ -538,7 +542,11 @@ mod reader {
     }
 
     pub(super) fn diagnostic() -> Ds4Diagnostic {
-        fn build(guard: &mut DiagState) -> Ds4Diagnostic {
+        fn build(
+            guard: &mut DiagState,
+            suspects: Vec<crate::blockers::BlockerProgram>,
+            hidhide: Option<crate::hidhide::HidHideInfo>,
+        ) -> Ds4Diagnostic {
             Ds4Diagnostic {
                 supported: true,
                 active: guard.active,
@@ -570,11 +578,17 @@ mod reader {
                     .map(|at| at.elapsed().as_millis() as u64),
                 emitted_states: guard.emitted_states,
                 battery: battery_level(),
+                suspects,
+                hidhide,
             }
         }
+        // Lus avant de verrouiller DIAG : le fil de lecture n'attend jamais
+        // une requête au pilote HidHide ni la table des processus.
+        let suspects = crate::blockers::running();
+        let hidhide = crate::hidhide::status();
         match DIAG.lock() {
-            Ok(mut guard) => build(&mut guard),
-            Err(poisoned) => build(&mut poisoned.into_inner()),
+            Ok(mut guard) => build(&mut guard, suspects, hidhide),
+            Err(poisoned) => build(&mut poisoned.into_inner(), suspects, hidhide),
         }
     }
 
@@ -1450,10 +1464,17 @@ mod reader {
                 report_len: caps.input_report_len,
             });
         }
+        // Le refus d'ouvrir la manette devient l'erreur du résumé : il dit
+        // pourquoi aucune manette n'est lue.
+        let access_error = candidates
+            .iter()
+            .find(|info| info.status.starts_with("ouverture"))
+            .map(|info| info.status.clone());
         with_diag(|diag| {
             diag.candidates = candidates;
             diag.scanning = false;
             diag.phase = "recherche";
+            diag.error = access_error.unwrap_or_default();
         });
         None
     }

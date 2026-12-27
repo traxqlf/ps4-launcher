@@ -99,6 +99,7 @@ jobs:
           body: |
             ## PulsePS4 v${{ steps.manifest.outputs.version }}
 
+            - Diagnostic manette : détection de HidHide (blocage « accès refusé » code 5), liste des programmes qui gardent la manette (DS4Windows, Steam…) et erreur d'accès affichée dans le résumé
             - Diagnostic manette en direct (touche F8) : interfaces vues par Windows, erreurs, calibrage, rapports reçus et état du pont natif
             - Son : plus aucun son du launcher en arrière-plan pendant un jeu (musique, thème et bruitages coupés, sourdine native de la WebView2)
             - DualShock 4 : lecture native prioritaire, Bluetooth fiabilisé (connexion, rapports complets, batterie et reconnexion)
