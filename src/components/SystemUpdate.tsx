@@ -3,6 +3,7 @@
    manuel. Le bandeau PS4 ne sert plus que d'indicateur ou de secours. */
 
 import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import type { Game } from "../types";
@@ -41,7 +42,18 @@ export function SystemUpdate({
     setUpdateError(null);
     playDialogYes();
     try {
-      await update.downloadAndInstall();
+      // D'abord le téléchargement : un échec réseau ne doit pas arrêter
+      // DS4Windows.
+      await update.download();
+      // Sur Windows, l'installateur NSIS ferme PulsePS4 et le relance :
+      // DS4Windows, s'il a été lancé par PulsePS4, doit être arrêté avant,
+      // sinon il resterait lancé après la mise à jour.
+      try {
+        await invoke("ds4windows_shutdown");
+      } catch (caught) {
+        console.error("[mise à jour] arrêt de DS4Windows impossible:", caught);
+      }
+      await update.install();
       await relaunch();
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);

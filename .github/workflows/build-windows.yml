@@ -99,6 +99,8 @@ jobs:
           body: |
             ## PulsePS4 v${{ steps.manifest.outputs.version }}
 
+            - DS4Windows : réglage « Lancer DS4Windows avec PulsePS4 » dans l'écran Diagnostic manette (F8) ; activé, PulsePS4 ouvre DS4Windows avec lui et l'arrête proprement à sa fermeture (sauf si un jeu tourne encore), pour que les jeux reçoivent une manette Xbox 360, sans toucher à un DS4Windows déjà lancé
+            - DS4Windows : détection automatique, choix manuel de DS4Windows.exe et bouton « Ouvrir DS4Windows maintenant »
             - Correction HidHide : le bouton « Autoriser PulsePS4 dans HidHide » écrivait un nom d'image coupé en deux (entrées invalides, HidHide Configuration Client qui ne s'ouvrait plus) ; il ajoute maintenant le bon nom et répare la liste
             - Diagnostic manette : bouton « Réparer la liste HidHide » quand la liste contient des entrées invalides, même sans blocage
             - Diagnostic manette : bouton « Autoriser PulsePS4 dans HidHide » pour ajouter pulseps4.exe à la liste blanche du pilote en un clic, sans ouvrir HidHide Configuration Client

@@ -14,6 +14,7 @@ use base64::Engine as _;
 mod blockers;
 mod detect;
 mod ds4;
+mod ds4windows;
 mod hidhide;
 mod themes;
 #[cfg(test)]
@@ -2103,6 +2104,15 @@ struct ActiveSession {
 
 static ACTIVE_SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
+/// Vrai si une partie suivie est en cours (jeu encore lancé). Sert à garder
+/// DS4Windows en vie tant qu'un jeu en a besoin.
+pub(crate) fn game_session_active() -> bool {
+    ACTIVE_SESSION
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false)
+}
+
 /// Sérialise la clôture d'une session : le moniteur et `quit_app` peuvent
 /// arriver en même temps, un seul crédite la durée.
 static SESSION_FINALIZE_LOCK: Mutex<()> = Mutex::new(());
@@ -2969,6 +2979,12 @@ fn quit_app(app: tauri::AppHandle) {
             &session.finalized,
             true,
         );
+        // Le jeu tourne encore : DS4Windows, lancé par PulsePS4, reste actif
+        // pour lui et ne sera pas arrêté par la destruction de la fenêtre.
+        ds4windows::keep_running_after_exit();
+    } else {
+        // Fermeture normale : arrête le DS4Windows que PulsePS4 avait lancé.
+        ds4windows::shutdown_if_owned();
     }
     app.exit(0);
 }
@@ -3275,6 +3291,10 @@ fn launch_game(app: tauri::AppHandle, id: String) -> Result<Vec<Game>, String> {
     let mut games = load_games(&app)?;
     let PreparedLaunch { exe, title, args } = prepare_launch(&mut games, &id, now_millis())?;
     save_games(&app, &games)?;
+
+    // DS4Windows (si le lancement automatique est activé) : relancé avant le
+    // jeu s'il a été fermé depuis le démarrage de PulsePS4.
+    ds4windows::ensure_for_game(&app);
 
     // Instant exact du démarrage. Le splash reste au premier plan tant que le
     // jeu n'a pas affiché sa première image : le launcher n'est pas minimisé
@@ -3917,6 +3937,13 @@ pub fn run() {
                 .body(bytes)
                 .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
         })
+        .on_window_event(|_window, event| {
+            // Fermeture de la fenêtre (croix, Alt+F4, fin de l'application) :
+            // arrête le DS4Windows lancé par PulsePS4 s'il n'est plus utile.
+            if let tauri::WindowEvent::Destroyed = event {
+                ds4windows::shutdown_if_owned();
+            }
+        })
         .setup(|app| {
             // Plein écran natif imposé dès l'ouverture, quel que soit l'OS.
             if let Some(window) = app.get_webview_window("main") {
@@ -3941,6 +3968,8 @@ pub fn run() {
             });
             // Une passe de trophées, différée et silencieuse.
             sync_trophies_on_startup(app.handle().clone());
+            // DS4Windows : lancé avec PulsePS4 si le réglage est activé.
+            ds4windows::autostart(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3972,6 +4001,11 @@ pub fn run() {
             ds4::ds4_diagnostic,
             ds4::ds4_diagnostic_save,
             ds4::hidhide_allow_self,
+            ds4windows::ds4windows_status,
+            ds4windows::ds4windows_set_enabled,
+            ds4windows::ds4windows_set_path,
+            ds4windows::ds4windows_open,
+            ds4windows::ds4windows_shutdown,
             trophies::get_game_trophies,
             sync_game_trophies
         ])

@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { isGamepadSuspended, setGlobalGamepadLock } from "../hooks/useGamepad";
 import {
   getNativeGamepadDiagnostics,
@@ -50,6 +51,17 @@ interface HidHideInfo {
   hides_ds4: boolean;
   exe_path: string;
   blocking: boolean;
+}
+
+interface Ds4WindowsInfo {
+  supported: boolean;
+  installed: boolean;
+  path: string;
+  custom_path: boolean;
+  running: boolean;
+  owned: boolean;
+  enabled: boolean;
+  error: string;
 }
 
 interface Ds4Diagnostic {
@@ -215,6 +227,12 @@ export function GamepadDiagnostics() {
     tone: "ok" | "error";
     text: string;
   } | null>(null);
+  const [ds4, setDs4] = useState<Ds4WindowsInfo | null>(null);
+  const [ds4Busy, setDs4Busy] = useState(false);
+  const [ds4Notice, setDs4Notice] = useState<{
+    tone: "ok" | "error";
+    text: string;
+  } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -266,6 +284,8 @@ export function GamepadDiagnostics() {
     setSavedPath(null);
     setAllowing(false);
     setAllowNotice(null);
+    setDs4Busy(false);
+    setDs4Notice(null);
     closeButtonRef.current?.focus({ preventScroll: true });
   }, [open]);
 
@@ -280,10 +300,14 @@ export function GamepadDiagnostics() {
     let lastRight = false;
     const refresh = async () => {
       try {
-        const next = await invoke<Ds4Diagnostic>("ds4_diagnostic");
+        const [next, ds4Status] = await Promise.all([
+          invoke<Ds4Diagnostic>("ds4_diagnostic"),
+          invoke<Ds4WindowsInfo>("ds4windows_status").catch(() => null),
+        ]);
         if (!disposed) {
           setReport(next);
           setReadError(null);
+          if (ds4Status) setDs4(ds4Status);
         }
       } catch (cause) {
         if (!disposed) setReadError(String(cause));
@@ -374,7 +398,12 @@ export function GamepadDiagnostics() {
 
   const reportJson = report
     ? JSON.stringify(
-        { version: APP_VERSION, diagnostic: report, interface: bridge },
+        {
+          version: APP_VERSION,
+          diagnostic: report,
+          interface: bridge,
+          ds4windows: ds4,
+        },
         null,
         2,
       )
@@ -447,6 +476,124 @@ export function GamepadDiagnostics() {
       });
     } finally {
       setAllowing(false);
+    }
+  };
+
+  const refreshDs4 = async () => {
+    try {
+      setDs4(await invoke<Ds4WindowsInfo>("ds4windows_status"));
+    } catch {
+      // Le panneau garde le dernier état connu.
+    }
+  };
+
+  // Bouton « Activer / Désactiver le lancement automatique » : le backend
+  // enregistre le réglage et lance ou arrête DS4Windows aussitôt.
+  const toggleDs4Windows = async () => {
+    if (!ds4 || ds4Busy) return;
+    setDs4Busy(true);
+    setDs4Notice(null);
+    try {
+      const info = await invoke<Ds4WindowsInfo>("ds4windows_set_enabled", {
+        enabled: !ds4.enabled,
+      });
+      setDs4(info);
+      setDs4Notice({
+        tone: "ok",
+        text: info.enabled
+          ? info.running && info.owned
+            ? "DS4Windows est lancé avec PulsePS4. Il s’arrêtera à la fermeture de PulsePS4, sauf si un jeu tourne encore."
+            : info.running
+              ? "Lancement automatique activé. DS4Windows tourne déjà : PulsePS4 le laisse tel quel."
+              : "Lancement automatique activé."
+          : "DS4Windows ne sera plus lancé automatiquement.",
+      });
+    } catch (cause) {
+      setDs4Notice({
+        tone: "error",
+        text: `Réglage impossible : ${String(cause)}`,
+      });
+      await refreshDs4();
+    } finally {
+      setDs4Busy(false);
+    }
+  };
+
+  // Bouton « Choisir DS4Windows.exe… » : sélecteur natif puis validation par
+  // le backend (fichier existant et nom d'exécutable DS4Windows).
+  const chooseDs4Windows = async () => {
+    if (ds4Busy) return;
+    setDs4Busy(true);
+    setDs4Notice(null);
+    try {
+      const selected = await openFileDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "DS4Windows", extensions: ["exe"] }],
+      });
+      if (typeof selected !== "string") return;
+      const info = await invoke<Ds4WindowsInfo>("ds4windows_set_path", {
+        path: selected,
+      });
+      setDs4(info);
+      setDs4Notice({
+        tone: "ok",
+        text: "Chemin de DS4Windows enregistré.",
+      });
+    } catch (cause) {
+      setDs4Notice({
+        tone: "error",
+        text: `Choix impossible : ${String(cause)}`,
+      });
+    } finally {
+      setDs4Busy(false);
+    }
+  };
+
+  // Bouton « Détection automatique » : oublie le chemin choisi à la main.
+  const resetDs4Path = async () => {
+    if (ds4Busy) return;
+    setDs4Busy(true);
+    setDs4Notice(null);
+    try {
+      const info = await invoke<Ds4WindowsInfo>("ds4windows_set_path", {
+        path: "",
+      });
+      setDs4(info);
+      setDs4Notice({
+        tone: "ok",
+        text: info.installed
+          ? "Détection automatique rétablie."
+          : "Détection automatique rétablie, mais DS4Windows reste introuvable.",
+      });
+    } catch (cause) {
+      setDs4Notice({
+        tone: "error",
+        text: `Détection impossible : ${String(cause)}`,
+      });
+    } finally {
+      setDs4Busy(false);
+    }
+  };
+
+  // Bouton « Ouvrir DS4Windows maintenant » : relance DS4Windows sans attendre
+  // le prochain lancement de PulsePS4.
+  const openDs4Windows = async () => {
+    if (ds4Busy) return;
+    setDs4Busy(true);
+    setDs4Notice(null);
+    try {
+      const info = await invoke<Ds4WindowsInfo>("ds4windows_open");
+      setDs4(info);
+      setDs4Notice({ tone: "ok", text: "DS4Windows est lancé." });
+    } catch (cause) {
+      setDs4Notice({
+        tone: "error",
+        text: `Lancement impossible : ${String(cause)}`,
+      });
+      await refreshDs4();
+    } finally {
+      setDs4Busy(false);
     }
   };
 
@@ -780,6 +927,125 @@ export function GamepadDiagnostics() {
             </Section>
           ) : null}
 
+          {ds4 ? (
+            <Section title="DS4Windows (manette Xbox pour les jeux)">
+              {!ds4.supported ? (
+                <p className="text-white/55">
+                  Disponible uniquement sous Windows : DS4Windows émule une
+                  manette Xbox 360 pour les jeux qui ne lisent pas la
+                  DualShock 4.
+                </p>
+              ) : (
+                <>
+                  <Row label="Programme">
+                    {ds4.installed ? (
+                      <>
+                        trouvé
+                        <span className="block break-all text-[max(10px,calc(11*var(--u)))] text-white/55">
+                          {ds4.path}
+                        </span>
+                      </>
+                    ) : (
+                      "introuvable"
+                    )}
+                  </Row>
+                  <Row label="Lancement automatique">
+                    {ds4.enabled ? "activé" : "désactivé"}
+                  </Row>
+                  <Row label="État">
+                    {ds4.running
+                      ? ds4.owned
+                        ? "en cours · lancé par PulsePS4"
+                        : "en cours · déjà lancé avant PulsePS4"
+                      : "arrêté"}
+                  </Row>
+                  {ds4.error ? (
+                    <p role="alert" className="text-rose-200">
+                      {ds4.error}
+                    </p>
+                  ) : null}
+                  <p className="text-white/60">
+                    DS4Windows émule une manette Xbox 360 pour les jeux qui ne
+                    lisent pas la DualShock 4. Activé, PulsePS4 ouvre
+                    DS4Windows en même temps que lui (réduit dans la zone de
+                    notification) et l’arrête proprement quand il se ferme,
+                    sauf si DS4Windows tournait déjà avant ou qu’un jeu tourne
+                    encore.
+                  </p>
+                  {!ds4.installed ? (
+                    <p className="rounded-[calc(8*var(--u))] border border-amber-400/25 bg-amber-400/[0.07] px-[calc(14*var(--u))] py-[calc(10*var(--u))] text-amber-100/90">
+                      DS4Windows est introuvable : installe-le, ou choisis
+                      DS4Windows.exe dans son dossier d’installation.
+                    </p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-[calc(10*var(--u))]">
+                    {ds4.installed ? (
+                      <button
+                        type="button"
+                        data-diag-action="ds4windows-toggle"
+                        onClick={() => void toggleDs4Windows()}
+                        disabled={ds4Busy}
+                        className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                      >
+                        {ds4.enabled
+                          ? "Désactiver le lancement automatique"
+                          : "Activer le lancement automatique"}
+                      </button>
+                    ) : null}
+                    {ds4.installed && ds4.enabled && !ds4.running ? (
+                      <button
+                        type="button"
+                        data-diag-action="ds4windows-open"
+                        onClick={() => void openDs4Windows()}
+                        disabled={ds4Busy}
+                        className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                      >
+                        Ouvrir DS4Windows maintenant
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-diag-action="ds4windows-choose"
+                      onClick={() => void chooseDs4Windows()}
+                      disabled={ds4Busy}
+                      className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                    >
+                      Choisir DS4Windows.exe…
+                    </button>
+                    {ds4.custom_path ? (
+                      <button
+                        type="button"
+                        data-diag-action="ds4windows-auto"
+                        onClick={() => void resetDs4Path()}
+                        disabled={ds4Busy}
+                        className={`${ACTION_BUTTON} disabled:cursor-wait disabled:opacity-60`}
+                      >
+                        Détection automatique
+                      </button>
+                    ) : null}
+                    {ds4Busy ? (
+                      <span className="text-white/70">
+                        Opération en cours…
+                      </span>
+                    ) : null}
+                  </div>
+                  {ds4Notice ? (
+                    <p
+                      role={ds4Notice.tone === "error" ? "alert" : "status"}
+                      className={
+                        ds4Notice.tone === "error"
+                          ? "text-rose-200"
+                          : "text-emerald-200"
+                      }
+                    >
+                      {ds4Notice.text}
+                    </p>
+                  ) : null}
+                </>
+              )}
+            </Section>
+          ) : null}
+
           {report?.supported && (openFailure || suspects.length > 0) ? (
             <Section title="Programmes qui peuvent garder la manette">
               {suspects.length > 0 ? (
@@ -787,7 +1053,9 @@ export function GamepadDiagnostics() {
                   <p className="text-white/70">
                     {hidhideBlocks
                       ? "Tant que HidHide masque la manette, ces programmes ne sont pas la cause. Ferme-les quand même s’ils tournent :"
-                      : "Ferme ces programmes (icône de notification, clic droit puis Quitter) : la lecture reprend seule dès que la manette est libre."}
+                      : ds4?.owned
+                        ? "DS4Windows a été lancé par PulsePS4 (section DS4Windows ci-dessus). Ferme les autres programmes listés (icône de notification, clic droit puis Quitter) s’il y en a :"
+                        : "Ferme ces programmes (icône de notification, clic droit puis Quitter) : la lecture reprend seule dès que la manette est libre."}
                   </p>
                   {suspects.map((program) => (
                     <div

@@ -5,9 +5,11 @@ import { setGlobalGamepadLock } from "../hooks/useGamepad";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
+  openDialog: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.openDialog }));
 
 const DEVICE_ID =
   "Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 09cc)";
@@ -100,11 +102,25 @@ const DIAGNOSTIC = {
   hidhide: null,
 };
 
+// DS4Windows installé (C:\DS4Windows\DS4Windows.exe), arrêté et désactivé.
+const DS4WINDOWS = {
+  supported: true,
+  installed: true,
+  path: "C:\\DS4Windows\\DS4Windows.exe",
+  custom_path: false,
+  running: false,
+  owned: false,
+  enabled: false,
+  error: "",
+};
+
 beforeEach(() => {
   mocks.invoke.mockReset();
+  mocks.openDialog.mockReset();
   mocks.invoke.mockImplementation((command: string) => {
     if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
     if (command === "ds4_diagnostic_save") return Promise.resolve(SAVED_PATH);
+    if (command === "ds4windows_status") return Promise.resolve(DS4WINDOWS);
     return Promise.reject(new Error(`commande inattendue : ${command}`));
   });
 });
@@ -200,7 +216,16 @@ describe("GamepadDiagnostics", () => {
     fireEvent.keyDown(window, { key: "F8" });
     await screen.findAllByText(DEVICE_ID);
 
-    // Focus initial sur Fermer : Tab revient au premier bouton, Copier.
+    // Focus initial sur Fermer : Tab passe par les boutons DS4Windows
+    // (activer, choisir), puis atteint Copier.
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(
+      screen.getByRole("button", { name: "Activer le lancement automatique" }),
+    ).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(
+      screen.getByRole("button", { name: "Choisir DS4Windows.exe…" }),
+    ).toHaveFocus();
     fireEvent.keyDown(window, { key: "Tab" });
     expect(
       screen.getByRole("button", { name: "Copier le rapport" }),
@@ -212,6 +237,8 @@ describe("GamepadDiagnostics", () => {
     const copied = JSON.parse(writeText.mock.calls[0][0] as string);
     expect(copied.diagnostic.device_id).toBe(DEVICE_ID);
     expect(copied.interface.bridgeInstalled).toBe(false);
+    expect(copied.ds4windows.enabled).toBe(false);
+    expect(copied.ds4windows.path).toBe("C:\\DS4Windows\\DS4Windows.exe");
   });
 
   it("enregistre le rapport complet (diagnostic + pont) avec le bouton Enregistrer", async () => {
@@ -237,10 +264,211 @@ describe("GamepadDiagnostics", () => {
       version: string;
       diagnostic: { device_id: string };
       interface: { suspended: boolean };
+      ds4windows: { installed: boolean };
     };
     expect(saved.diagnostic.device_id).toBe(DEVICE_ID);
     expect(typeof saved.version).toBe("string");
     expect(saved.interface.suspended).toBe(false);
+    expect(saved.ds4windows.installed).toBe(true);
+  });
+
+  it("active puis désactive le lancement automatique de DS4Windows, au clavier", async () => {
+    let state = { ...DS4WINDOWS };
+    mocks.invoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
+      if (command === "ds4windows_status") return Promise.resolve(state);
+      if (command === "ds4windows_set_enabled") {
+        const enabled = (args as { enabled: boolean }).enabled;
+        state = {
+          ...state,
+          enabled,
+          running: enabled,
+          owned: enabled,
+        };
+        return Promise.resolve(state);
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    const toggle = await screen.findByRole("button", {
+      name: "Activer le lancement automatique",
+    });
+    expect(
+      screen.getByText("C:\\DS4Windows\\DS4Windows.exe"),
+    ).toBeInTheDocument();
+    // Focus initial sur Fermer : Tab atteint le bouton d'activation.
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(toggle).toHaveFocus();
+    fireEvent.keyDown(window, { key: "Enter" });
+
+    expect(
+      await screen.findByText(
+        "DS4Windows est lancé avec PulsePS4. Il s’arrêtera à la fermeture de PulsePS4, sauf si un jeu tourne encore.",
+      ),
+    ).toBeInTheDocument();
+    expect(mocks.invoke).toHaveBeenCalledWith("ds4windows_set_enabled", {
+      enabled: true,
+    });
+    expect(screen.getByText("en cours · lancé par PulsePS4")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Ouvrir DS4Windows maintenant" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Désactiver le lancement automatique" }),
+    );
+    expect(
+      await screen.findByText("DS4Windows ne sera plus lancé automatiquement."),
+    ).toBeInTheDocument();
+    expect(mocks.invoke).toHaveBeenCalledWith("ds4windows_set_enabled", {
+      enabled: false,
+    });
+    expect(screen.getByText("arrêté")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Activer le lancement automatique" }),
+    ).toBeInTheDocument();
+  });
+
+  it("choisit DS4Windows.exe à la main quand il est introuvable, puis rétablit la détection", async () => {
+    let state = {
+      ...DS4WINDOWS,
+      installed: false,
+      path: "",
+    };
+    mocks.invoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
+      if (command === "ds4windows_status") return Promise.resolve(state);
+      if (command === "ds4windows_set_path") {
+        const path = (args as { path: string }).path;
+        state = path
+          ? { ...state, installed: true, path, custom_path: true }
+          : { ...DS4WINDOWS, installed: false, path: "" };
+        return Promise.resolve(state);
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    mocks.openDialog.mockResolvedValue("C:\\DS4Windows\\DS4Windows.exe");
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/DS4Windows est introuvable : installe-le/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Activer le lancement automatique" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choisir DS4Windows.exe…" }),
+    );
+
+    expect(
+      await screen.findByText("Chemin de DS4Windows enregistré."),
+    ).toBeInTheDocument();
+    expect(mocks.openDialog).toHaveBeenCalledWith({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "DS4Windows", extensions: ["exe"] }],
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith("ds4windows_set_path", {
+      path: "C:\\DS4Windows\\DS4Windows.exe",
+    });
+    expect(
+      screen.getByRole("button", { name: "Activer le lancement automatique" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Détection automatique" }),
+    );
+    expect(
+      await screen.findByText(
+        "Détection automatique rétablie, mais DS4Windows reste introuvable.",
+      ),
+    ).toBeInTheDocument();
+    expect(mocks.invoke).toHaveBeenCalledWith("ds4windows_set_path", {
+      path: "",
+    });
+  });
+
+  it("n'enregistre pas le choix quand le sélecteur de fichiers est annulé", async () => {
+    const state = { ...DS4WINDOWS, installed: false, path: "" };
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
+      if (command === "ds4windows_status") return Promise.resolve(state);
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    mocks.openDialog.mockResolvedValue(null);
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Choisir DS4Windows.exe…" }),
+    );
+    await screen.findByText(/DS4Windows est introuvable : installe-le/);
+    expect(
+      mocks.invoke.mock.calls.filter(
+        ([command]) => command === "ds4windows_set_path",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("explique l'échec d'activation de DS4Windows et garde le réglage désactivé", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
+      if (command === "ds4windows_status") return Promise.resolve(DS4WINDOWS);
+      if (command === "ds4windows_set_enabled") {
+        return Promise.reject(
+          "DS4Windows n’a pas pu être lancé : accès refusé",
+        );
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Activer le lancement automatique",
+      }),
+    );
+    expect(
+      await screen.findByText(
+        /Réglage impossible : DS4Windows n’a pas pu être lancé : accès refusé/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Activer le lancement automatique" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("désactivé")).toBeInTheDocument();
+  });
+
+  it("explique que DS4Windows n'est disponible que sous Windows", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "ds4_diagnostic") return Promise.resolve(DIAGNOSTIC);
+      if (command === "ds4windows_status") {
+        return Promise.resolve({
+          supported: false,
+          installed: false,
+          path: "",
+          custom_path: false,
+          running: false,
+          owned: false,
+          enabled: false,
+          error: "",
+        });
+      }
+      return Promise.reject(new Error(`commande inattendue : ${command}`));
+    });
+    render(<GamepadDiagnostics />);
+    fireEvent.keyDown(window, { key: "F8" });
+
+    expect(
+      await screen.findByText(/Disponible uniquement sous Windows/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Choisir DS4Windows.exe…" }),
+    ).not.toBeInTheDocument();
   });
 
   it("montre HidHide et les programmes qui gardent la manette quand l'ouverture est refusée", async () => {
