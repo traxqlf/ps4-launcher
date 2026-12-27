@@ -21,6 +21,13 @@ export const UPDATE_NOTE_STORAGE_KEY = "pulseps4:update-note-seen";
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: "1.1.1",
+    highlights: [
+      "DS4Windows : nouveau réglage « Lancer DS4Windows avec PulsePS4 » dans l'écran Diagnostic manette (F8). Activé, PulsePS4 ouvre DS4Windows en même temps que lui et l'arrête proprement à sa fermeture (sauf si un jeu tourne encore), pour que les jeux reçoivent une manette Xbox 360.",
+      "Le réglage détecte DS4Windows tout seul (ou laisse choisir DS4Windows.exe). Un DS4Windows déjà lancé par l'utilisateur n'est jamais relancé ni arrêté, y compris lors d'une mise à jour de PulsePS4.",
+    ],
+  },
+  {
     version: "1.1.0",
     highlights: [
       "DS4Windows : nouveau réglage « Lancer DS4Windows avec PulsePS4 » dans l'écran Diagnostic manette (F8). Activé, PulsePS4 ouvre DS4Windows en même temps que lui et l'arrête proprement à sa fermeture (sauf si un jeu tourne encore), pour que les jeux reçoivent une manette Xbox 360.",
